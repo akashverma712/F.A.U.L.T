@@ -1,3 +1,4 @@
+
 package main
 
 import (
@@ -10,6 +11,7 @@ import (
 	"github.com/akashverma712/faultline/internal/api"
 	"github.com/akashverma712/faultline/internal/database"
 	"github.com/akashverma712/faultline/internal/experiment"
+	"github.com/akashverma712/faultline/internal/job"
 )
 
 func main() {
@@ -30,10 +32,11 @@ func main() {
 		log.Fatal("Database migrations failed:", err)
 	}
 
+	jobStore := job.NewStore(db)
 	experimentStore := experiment.NewStore(db)
 	agentStore := agent.NewStore(db)
 
-	router := api.NewRouter(experimentStore, agentStore)
+	router := api.NewRouter(experimentStore, agentStore, jobStore)
 
 	port := os.Getenv("PORT")
 	if port == "" {

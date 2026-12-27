@@ -1,0 +1,152 @@
+package job
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+
+	"github.com/google/uuid"
+)
+
+type Handler struct {
+	store *Store
+}
+
+func NewHandler(store *Store) *Handler {
+	return &Handler{store: store}
+}
+
+func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("POST /api/v1/jobs", h.Create)
+	mux.HandleFunc("GET /api/v1/jobs", h.List)
+
+	mux.HandleFunc("POST /api/v1/agents/{id}/jobs/claim", h.Claim)
+
+	mux.HandleFunc("POST /api/v1/jobs/{id}/complete", h.Complete)
+	mux.HandleFunc("POST /api/v1/jobs/{id}/fail", h.Fail)
+}
+
+func respondJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(data)
+}
+
+func parseUUID(value string) (uuid.UUID, error) {
+	return uuid.Parse(value)
+}
+
+func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
+	var req CreateRequest
+
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Invalid JSON", http.StatusBadRequest)
+		return
+	}
+
+	if req.JobType == "" {
+		http.Error(w, "job_type is required", http.StatusBadRequest)
+		return
+	}
+
+	if len(req.Payload) > 0 && !json.Valid(req.Payload) {
+		http.Error(w, "Invalid payload JSON", http.StatusBadRequest)
+		return
+	}
+
+	// Only allow explicitly supported job types.
+	switch req.JobType {
+	case "health_check", "cpu_stress", "memory_stress":
+	default:
+		http.Error(w, "Unsupported job type", http.StatusBadRequest)
+		return
+	}
+
+	j, err := h.store.Create(r.Context(), req)
+	if err != nil {
+		http.Error(w, "Failed to create job", http.StatusInternalServerError)
+		return
+	}
+
+	respondJSON(w, http.StatusCreated, j)
+}
+
+func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
+	jobs, err := h.store.List(r.Context())
+	if err != nil {
+		http.Error(w, "Failed to fetch jobs", http.StatusInternalServerError)
+		return
+	}
+
+	respondJSON(w, http.StatusOK, jobs)
+}
+
+func (h *Handler) Claim(w http.ResponseWriter, r *http.Request) {
+	agentID, err := parseUUID(r.PathValue("id"))
+	if err != nil {
+		http.Error(w, "Invalid agent ID", http.StatusBadRequest)
+		return
+	}
+
+	j, err := h.store.Claim(r.Context(), agentID)
+	if err != nil {
+		if errors.Is(err, ErrNoJobsAvailable) {
+			respondJSON(w, http.StatusNoContent, nil)
+			return
+		}
+
+		http.Error(w, "Failed to claim job: "+err.Error(), http.StatusConflict)
+		return
+	}
+
+	respondJSON(w, http.StatusOK, j)
+}
+
+func (h *Handler) Complete(w http.ResponseWriter, r *http.Request) {
+	h.updateResult(w, r, true)
+}
+
+func (h *Handler) Fail(w http.ResponseWriter, r *http.Request) {
+	h.updateResult(w, r, false)
+}
+
+func (h *Handler) updateResult(w http.ResponseWriter, r *http.Request, completed bool) {
+	jobID, err := parseUUID(r.PathValue("id"))
+	if err != nil {
+		http.Error(w, "Invalid job ID", http.StatusBadRequest)
+		return
+	}
+
+	var req struct {
+		AgentID uuid.UUID       `json:"agent_id"`
+		Result  json.RawMessage `json:"result"`
+	}
+
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Invalid JSON", http.StatusBadRequest)
+		return
+	}
+
+	if req.AgentID == uuid.Nil {
+		http.Error(w, "agent_id is required", http.StatusBadRequest)
+		return
+	}
+
+	if len(req.Result) > 0 && !json.Valid(req.Result) {
+		http.Error(w, "Invalid result JSON", http.StatusBadRequest)
+		return
+	}
+
+	if completed {
+		err = h.store.Complete(r.Context(), jobID, req.AgentID, req.Result)
+	} else {
+		err = h.store.Fail(r.Context(), jobID, req.AgentID, req.Result)
+	}
+
+	if err != nil {
+		http.Error(w, "Failed to update job: "+err.Error(), http.StatusConflict)
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
