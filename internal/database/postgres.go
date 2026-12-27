@@ -7,6 +7,8 @@ import (
 	"embed"
 	"fmt"
 	"time"
+	"log"
+    "strings"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
@@ -36,17 +38,32 @@ func Connect(ctx context.Context, databaseURL string) (*sql.DB, error) {
 	return db, nil
 }
 
+
 func RunMigrations(ctx context.Context, db *sql.DB) error {
-	content, err := migrationFiles.ReadFile(
-		"migrations/001_create_experiments.sql",
-	)
-	if err != nil {
-		return fmt.Errorf("read migration: %w", err)
-	}
+    migrations, err := migrationFiles.ReadDir("migrations")
+    if err != nil {
+        return fmt.Errorf("read migrations directory: %w", err)
+    }
 
-	if _, err := db.ExecContext(ctx, string(content)); err != nil {
-		return fmt.Errorf("run migration: %w", err)
-	}
+    for _, migration := range migrations {
+        if migration.IsDir() || !strings.HasSuffix(migration.Name(), ".sql") {
+            continue
+        }
 
-	return nil
+        path := "migrations/" + migration.Name()
+
+        content, err := migrationFiles.ReadFile(path)
+        if err != nil {
+            return fmt.Errorf("read migration %s: %w", migration.Name(), err)
+        }
+
+        if _, err := db.ExecContext(ctx, string(content)); err != nil {
+            return fmt.Errorf("run migration %s: %w", migration.Name(), err)
+        }
+
+        log.Printf("Migration applied: %s", migration.Name())
+    }
+
+    return nil
 }
+

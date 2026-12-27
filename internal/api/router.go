@@ -4,14 +4,21 @@ package api
 import (
 	"net/http"
 
+	"github.com/akashverma712/faultline/internal/agent"
 	"github.com/akashverma712/faultline/internal/experiment"
 	"github.com/akashverma712/faultline/internal/middleware"
 )
 
-func NewRouter(store *experiment.Store) http.Handler {
+func NewRouter(
+	store *experiment.Store,
+	agentStore *agent.Store,
+) http.Handler {
 	mux := http.NewServeMux()
 
 	handler := experiment.NewHandler(store)
+	agentHandler := agent.NewHandler(agentStore)
+
+	agentHandler.RegisterRoutes(mux)
 
 	mux.HandleFunc("POST /api/v1/experiments", handler.Create)
 	mux.HandleFunc("GET /api/v1/experiments", handler.List)
