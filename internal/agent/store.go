@@ -3,6 +3,9 @@ package agent
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"math"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -15,7 +18,11 @@ func NewStore(db *sql.DB) *Store {
 	return &Store{db: db}
 }
 
-func (s *Store) Register(ctx context.Context, req RegisterRequest, ip string) (*Agent, error) {
+func (s *Store) Register(
+	ctx context.Context,
+	req RegisterRequest,
+	ip string,
+) (*Agent, error) {
 	a := &Agent{}
 
 	err := s.db.QueryRowContext(ctx, `
@@ -46,7 +53,10 @@ func (s *Store) Register(ctx context.Context, req RegisterRequest, ip string) (*
 	return a, nil
 }
 
-func (s *Store) Heartbeat(ctx context.Context, id uuid.UUID) error {
+func (s *Store) Heartbeat(
+	ctx context.Context,
+	id uuid.UUID,
+) error {
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE agents
 		SET status = 'online',
@@ -77,11 +87,9 @@ func (s *Store) List(ctx context.Context) ([]Agent, error) {
 		FROM agents
 		ORDER BY created_at DESC
 	`)
-
 	if err != nil {
 		return nil, err
 	}
-
 	defer rows.Close()
 
 	var agents []Agent
@@ -89,7 +97,7 @@ func (s *Store) List(ctx context.Context) ([]Agent, error) {
 	for rows.Next() {
 		var a Agent
 
-		err := rows.Scan(
+		if err := rows.Scan(
 			&a.ID,
 			&a.Name,
 			&a.Hostname,
@@ -97,9 +105,7 @@ func (s *Store) List(ctx context.Context) ([]Agent, error) {
 			&a.Status,
 			&a.LastHeartbeat,
 			&a.CreatedAt,
-		)
-
-		if err != nil {
+		); err != nil {
 			return nil, err
 		}
 
@@ -107,4 +113,97 @@ func (s *Store) List(ctx context.Context) ([]Agent, error) {
 	}
 
 	return agents, rows.Err()
+}
+
+func (s *Store) MarkOffline(
+	ctx context.Context,
+	timeout time.Duration,
+) (int64, error) {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE agents
+		SET status = 'offline'
+		WHERE status = 'online'
+		  AND last_heartbeat < NOW() - ($1 * INTERVAL '1 second')
+	`, timeout.Seconds())
+
+	if err != nil {
+		return 0, err
+	}
+
+	return result.RowsAffected()
+}
+
+// SaveMetrics persists an agent's system metrics.
+func (s *Store) SaveMetrics(
+	ctx context.Context,
+	agentID uuid.UUID,
+	metrics AgentMetrics,
+) error {
+
+	if agentID == uuid.Nil {
+		return fmt.Errorf("invalid agent ID")
+	}
+
+	if math.IsNaN(metrics.CPUUsagePercent) ||
+		math.IsInf(metrics.CPUUsagePercent, 0) ||
+		metrics.CPUUsagePercent < 0 ||
+		metrics.CPUUsagePercent > 100 {
+		return fmt.Errorf("invalid CPU usage percentage")
+	}
+
+	if math.IsNaN(metrics.MemoryPercent) ||
+		math.IsInf(metrics.MemoryPercent, 0) ||
+		metrics.MemoryPercent < 0 ||
+		metrics.MemoryPercent > 100 {
+		return fmt.Errorf("invalid memory percentage")
+	}
+
+	if metrics.MemoryUsedKB > metrics.MemoryTotalKB {
+		return fmt.Errorf("memory used cannot exceed total memory")
+	}
+
+	if metrics.MemoryTotalKB > math.MaxInt64 ||
+		metrics.MemoryUsedKB > math.MaxInt64 {
+		return fmt.Errorf("memory metrics exceed PostgreSQL BIGINT range")
+	}
+
+	if metrics.ProcessCount < 0 {
+		return fmt.Errorf("invalid process count")
+	}
+
+	collectedAt := metrics.CollectedAt
+	if collectedAt.IsZero() {
+		collectedAt = time.Now().UTC()
+	}
+
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO agent_metrics (
+			agent_id,
+			cpu_usage_percent,
+			memory_total_kb,
+			memory_used_kb,
+			memory_percent,
+			process_count,
+			collected_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+	`,
+		agentID,
+		metrics.CPUUsagePercent,
+		int64(metrics.MemoryTotalKB),
+		int64(metrics.MemoryUsedKB),
+		metrics.MemoryPercent,
+		metrics.ProcessCount,
+		collectedAt,
+	)
+
+	if err != nil {
+		return fmt.Errorf("save agent metrics: %w", err)
+	}
+
+	return nil
 }

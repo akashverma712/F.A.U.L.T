@@ -1,0 +1,24 @@
+
+---
+- name: FAULTLINE Remote Agent Execution
+  hosts: all
+  become: false
+
+  tasks:
+    - name: Check remote operating system
+      command: uname -a
+      register: system_info
+      changed_when: false
+
+    - name: Display system information
+      debug:
+        var: system_info.stdout
+
+    - name: Check available memory
+      command: free -m
+      register: memory_info
+      changed_when: false
+
+    - name: Display memory information
+      debug:
+        var: memory_info.stdout

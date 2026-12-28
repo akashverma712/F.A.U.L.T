@@ -1,11 +1,14 @@
-
 package main
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/akashverma712/faultline/internal/agent"
 	"github.com/akashverma712/faultline/internal/api"
@@ -32,21 +35,72 @@ func main() {
 		log.Fatal("Database migrations failed:", err)
 	}
 
+	if err := db.PingContext(ctx); err != nil {
+		log.Fatal("Database ping failed:", err)
+	}
+
 	jobStore := job.NewStore(db)
 	experimentStore := experiment.NewStore(db)
 	agentStore := agent.NewStore(db)
 
-	router := api.NewRouter(experimentStore, agentStore, jobStore)
+	router := api.NewRouter(
+		experimentStore,
+		agentStore,
+		jobStore,
+	)
 
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8080"
 	}
 
-	log.Println("FAULTLINE CONTROL PLANE")
-	log.Println("Server running on http://localhost:" + port)
-
-	if err := http.ListenAndServe(":"+port, router); err != nil {
-		log.Fatal("Server failed:", err)
+	server := &http.Server{
+		Addr:              ":" + port,
+		Handler:           router,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
+
+	serverErrors := make(chan error, 1)
+
+	go func() {
+		log.Println("FAULTLINE CONTROL PLANE")
+		log.Println("Server running on http://localhost:" + port)
+
+		serverErrors <- server.ListenAndServe()
+	}()
+
+	shutdownCtx, stop := signal.NotifyContext(
+		context.Background(),
+		os.Interrupt,
+		syscall.SIGTERM,
+	)
+	defer stop()
+
+	select {
+	case err := <-serverErrors:
+		if !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal("Server failed:", err)
+		}
+
+	case <-shutdownCtx.Done():
+		log.Println("Shutdown signal received")
+
+		timeoutCtx, cancel := context.WithTimeout(
+			context.Background(),
+			10*time.Second,
+		)
+		defer cancel()
+
+		if err := server.Shutdown(timeoutCtx); err != nil {
+			log.Println("Graceful shutdown failed:", err)
+			if closeErr := server.Close(); closeErr != nil {
+				log.Println("Server close failed:", closeErr)
+			}
+		}
+	}
+
+	log.Println("FAULTLINE CONTROL PLANE SHUTDOWN")
 }

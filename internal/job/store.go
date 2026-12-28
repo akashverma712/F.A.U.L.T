@@ -1,3 +1,4 @@
+
 package job
 
 import (
@@ -26,6 +27,7 @@ func (s *Store) Create(ctx context.Context, req CreateRequest) (*Job, error) {
 	}
 
 	var j Job
+	var result []byte
 
 	err := s.db.QueryRowContext(ctx, `
 		INSERT INTO jobs (experiment_id, job_type, payload)
@@ -44,7 +46,7 @@ func (s *Store) Create(ctx context.Context, req CreateRequest) (*Job, error) {
 		&j.JobType,
 		&j.Payload,
 		&j.Status,
-		&j.Result,
+		&result,
 		&j.CreatedAt,
 		&j.AssignedAt,
 		&j.StartedAt,
@@ -54,6 +56,8 @@ func (s *Store) Create(ctx context.Context, req CreateRequest) (*Job, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create job: %w", err)
 	}
+
+	j.Result = json.RawMessage(result)
 
 	return &j, nil
 }
@@ -75,6 +79,7 @@ func (s *Store) List(ctx context.Context) ([]Job, error) {
 
 	for rows.Next() {
 		var j Job
+		var result []byte
 
 		err := rows.Scan(
 			&j.ID,
@@ -83,20 +88,26 @@ func (s *Store) List(ctx context.Context) ([]Job, error) {
 			&j.JobType,
 			&j.Payload,
 			&j.Status,
-			&j.Result,
+			&result,
 			&j.CreatedAt,
 			&j.AssignedAt,
 			&j.StartedAt,
 			&j.CompletedAt,
 		)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("scan job: %w", err)
 		}
+
+		j.Result = json.RawMessage(result)
 
 		jobs = append(jobs, j)
 	}
 
-	return jobs, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate jobs: %w", err)
+	}
+
+	return jobs, nil
 }
 
 func (s *Store) Claim(ctx context.Context, agentID uuid.UUID) (*Job, error) {
@@ -121,6 +132,7 @@ func (s *Store) Claim(ctx context.Context, agentID uuid.UUID) (*Job, error) {
 	}
 
 	var j Job
+	var result []byte
 
 	err = tx.QueryRowContext(ctx, `
 		WITH next_job AS (
@@ -146,7 +158,7 @@ func (s *Store) Claim(ctx context.Context, agentID uuid.UUID) (*Job, error) {
 		&j.JobType,
 		&j.Payload,
 		&j.Status,
-		&j.Result,
+		&result,
 		&j.CreatedAt,
 		&j.AssignedAt,
 		&j.StartedAt,
@@ -156,15 +168,48 @@ func (s *Store) Claim(ctx context.Context, agentID uuid.UUID) (*Job, error) {
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNoJobsAvailable
 	}
+
 	if err != nil {
 		return nil, fmt.Errorf("claim job: %w", err)
 	}
+
+	j.Result = json.RawMessage(result)
 
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 
 	return &j, nil
+}
+
+func (s *Store) Start(
+	ctx context.Context,
+	jobID uuid.UUID,
+	agentID uuid.UUID,
+) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE jobs
+		SET status = 'running',
+		    started_at = NOW()
+		WHERE id = $1
+		  AND agent_id = $2
+		  AND status = 'assigned'
+	`, jobID, agentID)
+
+	if err != nil {
+		return fmt.Errorf("start job: %w", err)
+	}
+
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+
+	if rows == 0 {
+		return errors.New("job not found, not assigned to this agent, or already started")
+	}
+
+	return nil
 }
 
 func (s *Store) Complete(
@@ -184,7 +229,7 @@ func (s *Store) Complete(
 		    completed_at = NOW()
 		WHERE id = $2
 		  AND agent_id = $3
-		  AND status IN ('assigned', 'running')
+		  AND status = 'running'
 	`, result, jobID, agentID)
 
 	if err != nil {
@@ -197,7 +242,7 @@ func (s *Store) Complete(
 	}
 
 	if rows == 0 {
-		return errors.New("job not found, not assigned to this agent, or already finished")
+		return errors.New("job not found, not running, or not assigned to this agent")
 	}
 
 	return nil
@@ -220,7 +265,7 @@ func (s *Store) Fail(
 		    completed_at = NOW()
 		WHERE id = $2
 		  AND agent_id = $3
-		  AND status IN ('assigned', 'running')
+		  AND status = 'running'
 	`, result, jobID, agentID)
 
 	if err != nil {
@@ -233,7 +278,7 @@ func (s *Store) Fail(
 	}
 
 	if rows == 0 {
-		return errors.New("job not found, not assigned to this agent, or already finished")
+		return errors.New("job not found, not running, or not assigned to this agent")
 	}
 
 	return nil

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"log"
 
 	"github.com/google/uuid"
 )
@@ -22,6 +23,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 
 	mux.HandleFunc("POST /api/v1/agents/{id}/jobs/claim", h.Claim)
 
+	mux.HandleFunc("POST /api/v1/jobs/{id}/start", h.Start)
 	mux.HandleFunc("POST /api/v1/jobs/{id}/complete", h.Complete)
 	mux.HandleFunc("POST /api/v1/jobs/{id}/fail", h.Fail)
 }
@@ -54,17 +56,16 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Only allow explicitly supported job types.
 	switch req.JobType {
 	case "health_check", "cpu_stress", "memory_stress":
 	default:
 		http.Error(w, "Unsupported job type", http.StatusBadRequest)
 		return
 	}
-
 	j, err := h.store.Create(r.Context(), req)
 	if err != nil {
-		http.Error(w, "Failed to create job", http.StatusInternalServerError)
+		log.Printf("JOB CREATION ERROR: %v", err)
+		http.Error(w, "Failed to create job: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 
@@ -91,7 +92,7 @@ func (h *Handler) Claim(w http.ResponseWriter, r *http.Request) {
 	j, err := h.store.Claim(r.Context(), agentID)
 	if err != nil {
 		if errors.Is(err, ErrNoJobsAvailable) {
-			respondJSON(w, http.StatusNoContent, nil)
+			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 
@@ -102,6 +103,35 @@ func (h *Handler) Claim(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, j)
 }
 
+func (h *Handler) Start(w http.ResponseWriter, r *http.Request) {
+	jobID, err := parseUUID(r.PathValue("id"))
+	if err != nil {
+		http.Error(w, "Invalid job ID", http.StatusBadRequest)
+		return
+	}
+
+	var req struct {
+		AgentID uuid.UUID `json:"agent_id"`
+	}
+
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Invalid JSON", http.StatusBadRequest)
+		return
+	}
+
+	if req.AgentID == uuid.Nil {
+		http.Error(w, "agent_id is required", http.StatusBadRequest)
+		return
+	}
+
+	if err := h.store.Start(r.Context(), jobID, req.AgentID); err != nil {
+		http.Error(w, "Failed to start job: "+err.Error(), http.StatusConflict)
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (h *Handler) Complete(w http.ResponseWriter, r *http.Request) {
 	h.updateResult(w, r, true)
 }
@@ -110,7 +140,11 @@ func (h *Handler) Fail(w http.ResponseWriter, r *http.Request) {
 	h.updateResult(w, r, false)
 }
 
-func (h *Handler) updateResult(w http.ResponseWriter, r *http.Request, completed bool) {
+func (h *Handler) updateResult(
+	w http.ResponseWriter,
+	r *http.Request,
+	completed bool,
+) {
 	jobID, err := parseUUID(r.PathValue("id"))
 	if err != nil {
 		http.Error(w, "Invalid job ID", http.StatusBadRequest)
@@ -138,9 +172,19 @@ func (h *Handler) updateResult(w http.ResponseWriter, r *http.Request, completed
 	}
 
 	if completed {
-		err = h.store.Complete(r.Context(), jobID, req.AgentID, req.Result)
+		err = h.store.Complete(
+			r.Context(),
+			jobID,
+			req.AgentID,
+			req.Result,
+		)
 	} else {
-		err = h.store.Fail(r.Context(), jobID, req.AgentID, req.Result)
+		err = h.store.Fail(
+			r.Context(),
+			jobID,
+			req.AgentID,
+			req.Result,
+		)
 	}
 
 	if err != nil {
