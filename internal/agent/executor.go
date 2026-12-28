@@ -3,12 +3,14 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
 	"sync"
 	"time"
 
+	"github.com/akashverma712/faultline/internal/fault"
 	"github.com/akashverma712/faultline/internal/job"
 )
 
@@ -22,20 +24,61 @@ type ExecutionResult struct {
 	CPUs         int           `json:"cpus"`
 	MemoryMB     uint64        `json:"memory_mb"`
 	Metrics      *AgentMetrics `json:"metrics,omitempty"`
+	FaultResult  *fault.Result `json:"fault_result,omitempty"`
 	DurationMS   int64         `json:"duration_ms"`
 }
 
-type Executor struct{}
+type FaultJobPayload struct {
+	ExperimentID string `json:"experiment_id"`
+	Name         string `json:"name"`
+	Target       string `json:"target"`
+	FaultType    string `json:"fault_type"`
+	Duration     int    `json:"duration_seconds"`
+}
+
+type Executor struct {
+	faultEngine *fault.Engine
+	cleanup     *fault.CleanupManager
+	history     *fault.History
+}
+
 
 func NewExecutor() *Executor {
-	return &Executor{}
+	engine := fault.NewEngine()
+	fault.RegisterBuiltInFaults(engine)
+
+	return NewExecutorWithFaultEngine(engine)
+}
+
+
+func NewExecutorWithFaultEngine(engine *fault.Engine) *Executor {
+	if engine == nil {
+		engine = fault.NewEngine()
+	}
+
+	return &Executor{
+		faultEngine: engine,
+		cleanup:     fault.NewCleanupManager(),
+		history:     fault.NewHistory(1000),
+	}
+}
+
+func (e *Executor) RegisterFault(t fault.Type, f fault.Fault) {
+	e.faultEngine.Register(t, f)
+}
+
+func (e *Executor) CleanupManager() *fault.CleanupManager {
+	return e.cleanup
+}
+
+func (e *Executor) History() *fault.History {
+	return e.history
 }
 
 func (e *Executor) Execute(
 	ctx context.Context,
 	j job.Job,
 ) (json.RawMessage, error) {
-
 	start := time.Now()
 
 	result := ExecutionResult{
@@ -50,7 +93,6 @@ func (e *Executor) Execute(
 	var err error
 
 	switch j.JobType {
-
 	case "health_check":
 		err = e.healthCheck(ctx, &result)
 
@@ -59,6 +101,9 @@ func (e *Executor) Execute(
 
 	case "memory_stress":
 		err = e.memoryStress(ctx, j.Payload, &result)
+
+	case "fault_injection":
+		err = e.executeFault(ctx, j.Payload, &result)
 
 	default:
 		err = fmt.Errorf("unsupported job type: %s", j.JobType)
@@ -83,6 +128,73 @@ func (e *Executor) Execute(
 	return output, nil
 }
 
+func (e *Executor) executeFault(
+	ctx context.Context,
+	payload json.RawMessage,
+	result *ExecutionResult,
+) error {
+	var config FaultJobPayload
+
+	if err := json.Unmarshal(payload, &config); err != nil {
+		return fmt.Errorf("invalid fault injection payload: %w", err)
+	}
+
+	if config.ExperimentID == "" {
+		return errors.New("experiment ID is required")
+	}
+
+	if config.Target == "" {
+		return errors.New("fault target is required")
+	}
+
+	if config.FaultType == "" {
+		return errors.New("fault type is required")
+	}
+
+	if config.Duration < 1 || config.Duration > 300 {
+		return errors.New("fault duration must be between 1 and 300 seconds")
+	}
+
+	spec := fault.Spec{
+		ID:       config.ExperimentID,
+		Type:     fault.Type(config.FaultType),
+		Duration: time.Duration(config.Duration) * time.Second,
+	}
+
+	faultResult := e.faultEngine.Execute(ctx, spec)
+
+	e.history.Add(faultResult)
+
+	result.FaultResult = &faultResult
+
+	cleanupCtx, cancel := context.WithTimeout(
+		context.Background(),
+		10*time.Second,
+	)
+	defer cancel()
+
+	cleanupErr := e.cleanup.Run(cleanupCtx, config.ExperimentID)
+
+	if cleanupErr != nil {
+		return fmt.Errorf("fault cleanup failed: %w", cleanupErr)
+	}
+
+	switch faultResult.Status {
+	case "completed":
+		return nil
+
+	case "cancelled":
+		return context.Canceled
+
+	default:
+		if faultResult.Error != "" {
+			return fmt.Errorf("fault execution failed: %s", faultResult.Error)
+		}
+
+		return errors.New("fault execution failed")
+	}
+}
+
 func hostname() string {
 	name, err := os.Hostname()
 	if err != nil {
@@ -96,7 +208,6 @@ func (e *Executor) healthCheck(
 	ctx context.Context,
 	result *ExecutionResult,
 ) error {
-
 	metrics, err := CollectMetrics(ctx)
 	if err != nil {
 		return fmt.Errorf("health check failed: %w", err)
@@ -111,7 +222,6 @@ func (e *Executor) cpuStress(
 	ctx context.Context,
 	payload json.RawMessage,
 ) error {
-
 	var config struct {
 		DurationSeconds int `json:"duration_seconds"`
 	}
@@ -121,7 +231,7 @@ func (e *Executor) cpuStress(
 	}
 
 	if config.DurationSeconds < 1 || config.DurationSeconds > 10 {
-		return fmt.Errorf("duration must be between 1 and 10 seconds")
+		return errors.New("duration must be between 1 and 10 seconds")
 	}
 
 	workerCtx, cancel := context.WithCancel(ctx)
@@ -182,7 +292,6 @@ func (e *Executor) memoryStress(
 	payload json.RawMessage,
 	result *ExecutionResult,
 ) error {
-
 	var config struct {
 		MemoryMB int `json:"memory_mb"`
 	}
@@ -192,7 +301,7 @@ func (e *Executor) memoryStress(
 	}
 
 	if config.MemoryMB < 1 || config.MemoryMB > 64 {
-		return fmt.Errorf("memory must be between 1 and 64 MB")
+		return errors.New("memory must be between 1 and 64 MB")
 	}
 
 	if err := ctx.Err(); err != nil {

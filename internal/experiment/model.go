@@ -1,4 +1,3 @@
-
 package experiment
 
 import "time"
@@ -6,10 +5,10 @@ import "time"
 type Status string
 
 const (
-	StatusPending  Status = "pending"
-	StatusRunning  Status = "running"
+	StatusPending   Status = "pending"
+	StatusRunning   Status = "running"
 	StatusCompleted Status = "completed"
-	StatusFailed   Status = "failed"
+	StatusFailed    Status = "failed"
 	StatusCancelled Status = "cancelled"
 )
 
