@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 )
 
 type Engine struct {
+	mu     sync.RWMutex
 	faults map[Type]Fault
 }
 
@@ -18,45 +20,63 @@ func NewEngine() *Engine {
 }
 
 func (e *Engine) Register(t Type, f Fault) {
-	if f == nil {
+	if f == nil || t == "" {
 		return
 	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
 
 	e.faults[t] = f
 }
 
-func (e *Engine) Execute(
-	ctx context.Context,
-	spec Spec,
-) Result {
+func (e *Engine) Execute(ctx context.Context, spec Spec) Result {
+	start := time.Now().UTC()
+
 	result := Result{
 		ID:        spec.ID,
+		Target:    spec.Target,
 		Type:      spec.Type,
-		StartedAt: time.Now(),
 		Status:    "running",
+		StartedAt: start,
 	}
 
 	finish := func(status, message string) Result {
 		result.Status = status
 		result.Error = message
-		result.EndedAt = time.Now()
-		result.Duration = result.EndedAt.Sub(result.StartedAt)
+		result.EndedAt = time.Now().UTC()
+		result.Duration = result.EndedAt.Sub(start)
 		return result
 	}
 
-	if ctx.Err() != nil {
-		return finish("cancelled", ctx.Err().Error())
+	if ctx == nil {
+		return finish("failed", "execution context is required")
 	}
 
-	if spec.ID == "" || spec.Duration <= 0 {
-		return finish("failed", "invalid fault ID or duration")
+	if err := ctx.Err(); err != nil {
+		return finish("cancelled", err.Error())
 	}
 
-	if spec.Duration > 5*time.Minute {
-		return finish("failed", "fault duration exceeds maximum")
+	if spec.ID == "" {
+		return finish("failed", "fault ID is required")
 	}
 
+	if spec.Target == "" {
+		return finish("failed", "fault target is required")
+	}
+
+	if spec.Type == "" {
+		return finish("failed", "fault type is required")
+	}
+
+	if spec.Duration <= 0 || spec.Duration > 5*time.Minute {
+		return finish("failed", "fault duration must be between 1ns and 5 minutes")
+	}
+
+	e.mu.RLock()
 	f, exists := e.faults[spec.Type]
+	e.mu.RUnlock()
+
 	if !exists {
 		return finish(
 			"failed",
@@ -64,10 +84,7 @@ func (e *Engine) Execute(
 		)
 	}
 
-	faultCtx, cancel := context.WithTimeout(
-		ctx,
-		spec.Duration,
-	)
+	faultCtx, cancel := context.WithTimeout(ctx, spec.Duration)
 	defer cancel()
 
 	err := f.Execute(faultCtx, spec)
@@ -78,6 +95,10 @@ func (e *Engine) Execute(
 
 	if errors.Is(err, context.DeadlineExceeded) {
 		return finish("completed", "")
+	}
+
+	if errors.Is(err, context.Canceled) {
+		return finish("cancelled", err.Error())
 	}
 
 	if err != nil {

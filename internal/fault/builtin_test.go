@@ -1,4 +1,3 @@
-
 package fault
 
 import (
@@ -13,6 +12,7 @@ func TestRegisterBuiltInFaults(t *testing.T) {
 
 	result := engine.Execute(context.Background(), Spec{
 		ID:       "test-delay",
+		Target:   "localhost",
 		Type:     TypeDelay,
 		Duration: 20 * time.Millisecond,
 	})
@@ -30,6 +30,7 @@ func TestDelayFaultCancellation(t *testing.T) {
 
 	err := fault.Execute(ctx, Spec{
 		ID:       "cancel-test",
+		Target:   "localhost",
 		Type:     TypeDelay,
 		Duration: time.Second,
 	})
@@ -44,6 +45,7 @@ func TestAbortFault(t *testing.T) {
 
 	err := fault.Execute(context.Background(), Spec{
 		ID:       "abort-test",
+		Target:   "localhost",
 		Type:     TypeAbort,
 		Duration: time.Second,
 	})

@@ -3,8 +3,8 @@ package job
 import (
 	"encoding/json"
 	"errors"
-	"net/http"
 	"log"
+	"net/http"
 
 	"github.com/google/uuid"
 )
@@ -20,9 +20,7 @@ func NewHandler(store *Store) *Handler {
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/jobs", h.Create)
 	mux.HandleFunc("GET /api/v1/jobs", h.List)
-
 	mux.HandleFunc("POST /api/v1/agents/{id}/jobs/claim", h.Claim)
-
 	mux.HandleFunc("POST /api/v1/jobs/{id}/start", h.Start)
 	mux.HandleFunc("POST /api/v1/jobs/{id}/complete", h.Complete)
 	mux.HandleFunc("POST /api/v1/jobs/{id}/fail", h.Fail)
@@ -46,26 +44,55 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.JobType == "" {
-		http.Error(w, "job_type is required", http.StatusBadRequest)
-		return
-	}
-
-	if len(req.Payload) > 0 && !json.Valid(req.Payload) {
-		http.Error(w, "Invalid payload JSON", http.StatusBadRequest)
-		return
-	}
-
 	switch req.JobType {
-	case "health_check", "cpu_stress", "memory_stress":
+	case "health_check", "cpu_stress", "memory_stress", "fault_injection":
 	default:
 		http.Error(w, "Unsupported job type", http.StatusBadRequest)
 		return
 	}
+
+	if len(req.Payload) == 0 {
+		req.Payload = json.RawMessage(`{}`)
+	}
+
+	if !json.Valid(req.Payload) {
+		http.Error(w, "Invalid payload JSON", http.StatusBadRequest)
+		return
+	}
+
+	if req.JobType == "fault_injection" {
+		var payload struct {
+			ExperimentID string `json:"experiment_id"`
+			Target       string `json:"target"`
+			FaultType    string `json:"fault_type"`
+			Duration     int    `json:"duration"`
+		}
+
+		if err := json.Unmarshal(req.Payload, &payload); err != nil {
+			http.Error(w, "Invalid fault payload", http.StatusBadRequest)
+			return
+		}
+
+		if payload.ExperimentID == "" || payload.Target == "" || payload.FaultType == "" {
+			http.Error(w, "experiment_id, target and fault_type are required", http.StatusBadRequest)
+			return
+		}
+
+		if _, err := uuid.Parse(payload.ExperimentID); err != nil {
+			http.Error(w, "Invalid experiment_id", http.StatusBadRequest)
+			return
+		}
+
+		if payload.Duration < 1 || payload.Duration > 300 {
+			http.Error(w, "duration must be between 1 and 300 seconds", http.StatusBadRequest)
+			return
+		}
+	}
+
 	j, err := h.store.Create(r.Context(), req)
 	if err != nil {
 		log.Printf("JOB CREATION ERROR: %v", err)
-		http.Error(w, "Failed to create job: "+err.Error(), http.StatusInternalServerError)
+		http.Error(w, "Failed to create job", http.StatusInternalServerError)
 		return
 	}
 
@@ -96,7 +123,7 @@ func (h *Handler) Claim(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		http.Error(w, "Failed to claim job: "+err.Error(), http.StatusConflict)
+		http.Error(w, "Failed to claim job", http.StatusConflict)
 		return
 	}
 
@@ -125,7 +152,7 @@ func (h *Handler) Start(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.store.Start(r.Context(), jobID, req.AgentID); err != nil {
-		http.Error(w, "Failed to start job: "+err.Error(), http.StatusConflict)
+		http.Error(w, "Failed to start job", http.StatusConflict)
 		return
 	}
 
@@ -140,11 +167,7 @@ func (h *Handler) Fail(w http.ResponseWriter, r *http.Request) {
 	h.updateResult(w, r, false)
 }
 
-func (h *Handler) updateResult(
-	w http.ResponseWriter,
-	r *http.Request,
-	completed bool,
-) {
+func (h *Handler) updateResult(w http.ResponseWriter, r *http.Request, completed bool) {
 	jobID, err := parseUUID(r.PathValue("id"))
 	if err != nil {
 		http.Error(w, "Invalid job ID", http.StatusBadRequest)
@@ -166,29 +189,23 @@ func (h *Handler) updateResult(
 		return
 	}
 
-	if len(req.Result) > 0 && !json.Valid(req.Result) {
+	if len(req.Result) == 0 {
+		req.Result = json.RawMessage(`{}`)
+	}
+
+	if !json.Valid(req.Result) {
 		http.Error(w, "Invalid result JSON", http.StatusBadRequest)
 		return
 	}
 
 	if completed {
-		err = h.store.Complete(
-			r.Context(),
-			jobID,
-			req.AgentID,
-			req.Result,
-		)
+		err = h.store.Complete(r.Context(), jobID, req.AgentID, req.Result)
 	} else {
-		err = h.store.Fail(
-			r.Context(),
-			jobID,
-			req.AgentID,
-			req.Result,
-		)
+		err = h.store.Fail(r.Context(), jobID, req.AgentID, req.Result)
 	}
 
 	if err != nil {
-		http.Error(w, "Failed to update job: "+err.Error(), http.StatusConflict)
+		http.Error(w, "Failed to update job", http.StatusConflict)
 		return
 	}
 

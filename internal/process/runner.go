@@ -1,4 +1,3 @@
-
 package process
 
 import (
@@ -15,11 +14,11 @@ type Request struct {
 }
 
 type Result struct {
-	ExitCode  int    `json:"exit_code"`
-	Stdout    string `json:"stdout"`
-	Stderr    string `json:"stderr"`
-	Duration  string `json:"duration"`
-	Success   bool   `json:"success"`
+	ExitCode int    `json:"exit_code"`
+	Stdout   string `json:"stdout"`
+	Stderr   string `json:"stderr"`
+	Duration string `json:"duration"`
+	Success  bool   `json:"success"`
 }
 
 func Execute(ctx context.Context, req Request) (*Result, error) {

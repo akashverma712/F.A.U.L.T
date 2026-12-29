@@ -42,14 +42,12 @@ type Executor struct {
 	history     *fault.History
 }
 
-
 func NewExecutor() *Executor {
 	engine := fault.NewEngine()
 	fault.RegisterBuiltInFaults(engine)
 
 	return NewExecutorWithFaultEngine(engine)
 }
-
 
 func NewExecutorWithFaultEngine(engine *fault.Engine) *Executor {
 	if engine == nil {
@@ -156,9 +154,11 @@ func (e *Executor) executeFault(
 	}
 
 	spec := fault.Spec{
-		ID:       config.ExperimentID,
-		Type:     fault.Type(config.FaultType),
-		Duration: time.Duration(config.Duration) * time.Second,
+		ID:           config.ExperimentID,
+		ExperimentID: config.ExperimentID,
+		Target:       config.Target,
+		Type:         fault.Type(config.FaultType),
+		Duration:     time.Duration(config.Duration) * time.Second,
 	}
 
 	faultResult := e.faultEngine.Execute(ctx, spec)

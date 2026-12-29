@@ -31,13 +31,14 @@ func TestEngineExpectedTimeout(t *testing.T) {
 		context.Background(),
 		Spec{
 			ID:       "test-1",
+			Target:   "localhost",
 			Type:     TypeCPU,
 			Duration: 20 * time.Millisecond,
 		},
 	)
 
 	if result.Status != "completed" {
-		t.Fatalf("expected completed, got %s", result.Status)
+		t.Fatalf("expected completed, got %s: %s", result.Status, result.Error)
 	}
 }
 
@@ -52,6 +53,7 @@ func TestEngineExecutionFailure(t *testing.T) {
 		context.Background(),
 		Spec{
 			ID:       "test-2",
+			Target:   "localhost",
 			Type:     TypeCPU,
 			Duration: time.Second,
 		},
@@ -73,6 +75,7 @@ func TestEngineCancellation(t *testing.T) {
 		ctx,
 		Spec{
 			ID:       "test-3",
+			Target:   "localhost",
 			Type:     TypeCPU,
 			Duration: time.Second,
 		},

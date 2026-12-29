@@ -1,15 +1,9 @@
-
 package fault
 
 import (
 	"context"
 	"errors"
 	"time"
-)
-
-const (
-	TypeDelay Type = "delay"
-	TypeAbort Type = "abort"
 )
 
 type DelayFault struct{}

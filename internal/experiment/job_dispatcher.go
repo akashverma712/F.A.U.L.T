@@ -20,50 +20,37 @@ type JobDispatcher struct {
 	store JobCreator
 }
 
-func NewJobDispatcher(store JobCreator) *JobDispatcher {
-	return &JobDispatcher{
-		store: store,
-	}
-}
-
 type FaultJobPayload struct {
 	ExperimentID string `json:"experiment_id"`
 	Name         string `json:"name"`
 	Target       string `json:"target"`
 	FaultType    string `json:"fault_type"`
-	Duration     int    `json:"duration_seconds"`
+	Duration     int    `json:"duration"`
 }
 
-func (d *JobDispatcher) Dispatch(
-	ctx context.Context,
-	exp Experiment,
-) (*job.Job, error) {
+func NewJobDispatcher(store JobCreator) *JobDispatcher {
+	return &JobDispatcher{store: store}
+}
+
+func (d *JobDispatcher) Dispatch(ctx context.Context, exp Experiment) (*job.Job, error) {
 	if d.store == nil {
-		return nil, errors.New("job store is required")
+		return nil, errors.New("job store is not configured")
 	}
 
-	if exp.ID == "" {
+	if _, err := uuid.Parse(exp.ID); err != nil {
 		return nil, ErrInvalidExperimentID
 	}
 
-	experimentID, err := uuid.Parse(exp.ID)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidExperimentID, err)
-	}
-
 	if exp.Status != StatusPending {
-		return nil, fmt.Errorf(
-			"experiment must be pending, got %s",
-			exp.Status,
-		)
+		return nil, fmt.Errorf("experiment must be pending")
 	}
 
 	if exp.Target == "" || exp.FaultType == "" {
-		return nil, errors.New("experiment target and fault type are required")
+		return nil, errors.New("target and fault type are required")
 	}
 
-	if exp.Duration <= 0 || exp.Duration > 300 {
-		return nil, errors.New("experiment duration must be between 1 and 300 seconds")
+	if exp.Duration < 1 || exp.Duration > 300 {
+		return nil, errors.New("duration must be between 1 and 300 seconds")
 	}
 
 	payload := FaultJobPayload{
@@ -79,15 +66,19 @@ func (d *JobDispatcher) Dispatch(
 		return nil, fmt.Errorf("marshal fault payload: %w", err)
 	}
 
-	createdJob, err := d.store.Create(ctx, job.CreateRequest{
+	experimentID, err := uuid.Parse(exp.ID)
+	if err != nil {
+		return nil, ErrInvalidExperimentID
+	}
+
+	created, err := d.store.Create(ctx, job.CreateRequest{
 		ExperimentID: &experimentID,
 		JobType:      "fault_injection",
 		Payload:      data,
 	})
-
 	if err != nil {
-		return nil, fmt.Errorf("dispatch experiment job: %w", err)
+		return nil, fmt.Errorf("dispatch fault job: %w", err)
 	}
 
-	return createdJob, nil
+	return created, nil
 }

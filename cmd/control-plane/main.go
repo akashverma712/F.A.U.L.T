@@ -12,6 +12,7 @@ import (
 
 	"github.com/akashverma712/faultline/internal/agent"
 	"github.com/akashverma712/faultline/internal/api"
+	"github.com/akashverma712/faultline/internal/coordination"
 	"github.com/akashverma712/faultline/internal/database"
 	"github.com/akashverma712/faultline/internal/experiment"
 	"github.com/akashverma712/faultline/internal/job"
@@ -42,6 +43,8 @@ func main() {
 	jobStore := job.NewStore(db)
 	experimentStore := experiment.NewStore(db)
 	agentStore := agent.NewStore(db)
+	scheduler := coordination.NewScheduler(agentStore, jobStore)
+	go scheduler.Run(ctx, 10*time.Second)
 
 	router := api.NewRouter(
 		experimentStore,
