@@ -1,16 +1,17 @@
 
 ---
-- name: FAULTLINE Remote Agent Execution
+- name: FAULTLINE Remote Agent Health Check
   hosts: all
   become: false
+  gather_facts: true
 
   tasks:
-    - name: Check remote operating system
+    - name: Check operating system
       command: uname -a
       register: system_info
       changed_when: false
 
-    - name: Display system information
+    - name: Display operating system
       debug:
         var: system_info.stdout
 
@@ -22,3 +23,21 @@
     - name: Display memory information
       debug:
         var: memory_info.stdout
+
+    - name: Check disk usage
+      command: df -h
+      register: disk_info
+      changed_when: false
+
+    - name: Display disk information
+      debug:
+        var: disk_info.stdout
+
+    - name: Check system uptime
+      command: uptime
+      register: uptime_info
+      changed_when: false
+
+    - name: Display uptime
+      debug:
+        var: uptime_info.stdout

@@ -22,6 +22,10 @@ type Result struct {
 }
 
 func Execute(ctx context.Context, req Request) (*Result, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("context is required")
+	}
+
 	if req.Command == "" {
 		return nil, fmt.Errorf("command is required")
 	}
@@ -30,20 +34,22 @@ func Execute(ctx context.Context, req Request) (*Result, error) {
 		req.Timeout = 30 * time.Second
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, req.Timeout)
+	executionCtx, cancel := context.WithTimeout(ctx, req.Timeout)
 	defer cancel()
 
 	start := time.Now()
 
-	cmd := exec.CommandContext(ctx, req.Command, req.Args...)
+	cmd := exec.CommandContext(
+		executionCtx,
+		req.Command,
+		req.Args...,
+	)
 
-	stdout, err := cmd.Output()
+	output, err := cmd.CombinedOutput()
 
 	result := &Result{
-		Stdout:   string(stdout),
 		Duration: time.Since(start).String(),
 		Success:  err == nil,
-		ExitCode: 0,
 	}
 
 	if err != nil {
@@ -56,10 +62,14 @@ func Execute(ctx context.Context, req Request) (*Result, error) {
 			result.Stderr = err.Error()
 		}
 
-		if ctx.Err() != nil {
-			return result, ctx.Err()
+		if executionCtx.Err() != nil {
+			result.Stderr = string(output)
+			return result, executionCtx.Err()
 		}
+
+		return result, nil
 	}
 
+	result.Stdout = string(output)
 	return result, nil
 }

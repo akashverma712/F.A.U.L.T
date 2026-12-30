@@ -52,6 +52,10 @@ func (w *Worker) Run(ctx context.Context) {
 			return
 
 		case <-ticker.C:
+			if ctx.Err() != nil {
+				continue
+			}
+
 			w.processNextJob(ctx)
 		}
 	}
@@ -70,7 +74,6 @@ func (w *Worker) reportMetrics(ctx context.Context) {
 			return
 
 		case <-ticker.C:
-
 			metrics, err := CollectMetrics(ctx)
 			if err != nil {
 				if ctx.Err() == nil {
@@ -148,10 +151,8 @@ func (w *Worker) processNextJob(ctx context.Context) {
 			return
 		}
 
-		if reportErr := w.client.FailJob(
-			ctx,
+		if reportErr := w.reportFailure(
 			jobID,
-			w.agentID,
 			failureResult,
 		); reportErr != nil {
 			log.Println("Failed to report job failure:", reportErr)
@@ -171,4 +172,22 @@ func (w *Worker) processNextJob(ctx context.Context) {
 	}
 
 	log.Printf("Job completed successfully: %s", jobID)
+}
+
+func (w *Worker) reportFailure(
+	jobID string,
+	result json.RawMessage,
+) error {
+	ctx, cancel := context.WithTimeout(
+		context.Background(),
+		10*time.Second,
+	)
+	defer cancel()
+
+	return w.client.FailJob(
+		ctx,
+		jobID,
+		w.agentID,
+		result,
+	)
 }

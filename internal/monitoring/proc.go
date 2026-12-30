@@ -3,6 +3,7 @@ package monitoring
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/shirou/gopsutil/v4/mem"
 	"github.com/shirou/gopsutil/v4/process"
@@ -17,9 +18,13 @@ type SystemMetrics struct {
 }
 
 func ReadMetrics(ctx context.Context) (*SystemMetrics, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("context is required")
+	}
 
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	cpuUsage, err := CPUUsage(ctx, time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("read CPU metrics: %w", err)
 	}
 
 	memory, err := mem.VirtualMemoryWithContext(ctx)
@@ -37,10 +42,10 @@ func ReadMetrics(ctx context.Context) (*SystemMetrics, error) {
 	}
 
 	return &SystemMetrics{
+		CPUUsagePercent: cpuUsage,
 		MemoryTotalKB:   memory.Total / 1024,
 		MemoryUsedKB:    memory.Used / 1024,
 		MemoryPercent:   memory.UsedPercent,
 		ProcessCount:    len(processes),
-		CPUUsagePercent: 0,
 	}, nil
 }

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -91,6 +92,7 @@ func (s *RecoveryStore) Update(
 	}
 
 	rows, err := result.RowsAffected()
+
 	if err != nil {
 		return fmt.Errorf("check recovery update: %w", err)
 	}
@@ -190,7 +192,7 @@ func (s *RecoveryStore) ListByExperiment(
 	}
 	defer rows.Close()
 
-	result := make([]Recovery, 0)
+	recoveries := make([]Recovery, 0)
 
 	for rows.Next() {
 		var recovery Recovery
@@ -222,26 +224,28 @@ func (s *RecoveryStore) ListByExperiment(
 			recovery.CompletedAt = completedAt.Time
 		}
 
-		result = append(result, recovery)
+		recoveries = append(recoveries, recovery)
 	}
 
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate recovery records: %w", err)
 	}
 
-	return result, nil
+	return recoveries, nil
 }
 
 func nullableString(value string) interface{} {
 	if value == "" {
 		return nil
 	}
+
 	return value
 }
 
-func nullableTime(value interface{}) interface{} {
-	if t, ok := value.(interface{ IsZero() bool }); ok && t.IsZero() {
+func nullableTime(value time.Time) interface{} {
+	if value.IsZero() {
 		return nil
 	}
+
 	return value
 }

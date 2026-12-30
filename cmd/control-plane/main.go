@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"github.com/akashverma712/faultline/internal/experiment"
 	"github.com/akashverma712/faultline/internal/fault"
 	"github.com/akashverma712/faultline/internal/job"
+	"github.com/akashverma712/faultline/internal/remote"
 )
 
 func main() {
@@ -48,15 +50,77 @@ func main() {
 	recoveryStore := fault.NewRecoveryStore(db)
 	recoveryManager := fault.NewRecoveryManager(recoveryStore)
 
+	var recoveryExecutor fault.RecoveryFunc
+
+	ansibleInventory := os.Getenv("ANSIBLE_INVENTORY")
+	ansiblePlaybook := os.Getenv("ANSIBLE_RECOVERY_PLAYBOOK")
+
+	if ansibleInventory != "" && ansiblePlaybook != "" {
+		ansibleRunner := &remote.AnsibleRunner{
+			Inventory: ansibleInventory,
+			Playbook:  ansiblePlaybook,
+			Binary:    os.Getenv("ANSIBLE_BINARY"),
+			Timeout:   5 * time.Minute,
+		}
+
+		recoveryExecutor = func(
+			recoveryCtx context.Context,
+			recovery fault.Recovery,
+		) error {
+			log.Printf(
+				"Starting Ansible recovery: id=%s target=%s",
+				recovery.ID,
+				recovery.Target,
+			)
+
+			result, err := ansibleRunner.Execute(
+				recoveryCtx,
+				recovery.Target,
+			)
+
+			if err != nil {
+				if result != nil {
+					log.Printf(
+						"Ansible recovery output: %s",
+						result.Output,
+					)
+				}
+
+				return fmt.Errorf(
+					"ansible recovery failed for target %s: %w",
+					recovery.Target,
+					err,
+				)
+			}
+
+			log.Printf(
+				"Ansible recovery completed: id=%s duration=%s",
+				recovery.ID,
+				result.Duration,
+			)
+
+			return nil
+		}
+
+		log.Println("Ansible recovery executor configured")
+	} else {
+		log.Println(
+			"WARNING: Ansible recovery executor disabled; " +
+				"set ANSIBLE_INVENTORY and ANSIBLE_RECOVERY_PLAYBOOK",
+		)
+	}
+
 	recoveryHandler := fault.NewRecoveryHandler(
 		recoveryManager,
-		nil,
+		recoveryExecutor,
 	)
 
-	scheduler := coordination.NewScheduler(agentStore, jobStore)
+	scheduler := coordination.NewScheduler(
+		agentStore,
+		jobStore,
+	)
 
 	schedulerCtx, stopScheduler := context.WithCancel(ctx)
-	defer stopScheduler()
 
 	go scheduler.Run(schedulerCtx, 10*time.Second)
 
@@ -100,6 +164,7 @@ func main() {
 	select {
 	case err := <-serverErrors:
 		if !errors.Is(err, http.ErrServerClosed) {
+			stopScheduler()
 			log.Fatal("Server failed:", err)
 		}
 
