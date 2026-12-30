@@ -4,28 +4,48 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/akashverma712/faultline/internal/job"
 )
 
-type Handler struct {
-	store *Store
+type ExperimentDispatcher interface {
+	Dispatch(ctx context.Context, exp Experiment) (*job.Job, error)
 }
 
-func NewHandler(store *Store) *Handler {
-	return &Handler{store: store}
+type Handler struct {
+	store      *Store
+	dispatcher ExperimentDispatcher
+}
+
+func NewHandler(
+	store *Store,
+	dispatchers ...ExperimentDispatcher,
+) *Handler {
+	h := &Handler{store: store}
+
+	if len(dispatchers) > 0 {
+		h.dispatcher = dispatchers[0]
+	}
+
+	return h
 }
 
 func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 	var req CreateExperimentRequest
 
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+
+	if err := decoder.Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid JSON")
 		return
 	}
 
 	req.Name = strings.TrimSpace(req.Name)
+	req.Description = strings.TrimSpace(req.Description)
 	req.Target = strings.TrimSpace(req.Target)
 	req.FaultType = strings.TrimSpace(req.FaultType)
 
@@ -34,8 +54,18 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.Duration <= 0 || req.Duration > 3600 {
-		writeError(w, http.StatusBadRequest, "Duration must be between 1 and 3600 seconds")
+	if req.Duration < 1 || req.Duration > 300 {
+		writeError(w, http.StatusBadRequest, "Duration must be between 1 and 300 seconds")
+		return
+	}
+
+	if h.store == nil {
+		writeError(w, http.StatusInternalServerError, "Experiment store is not configured")
+		return
+	}
+
+	if h.dispatcher == nil {
+		writeError(w, http.StatusInternalServerError, "Experiment dispatcher is not configured")
 		return
 	}
 
@@ -48,7 +78,36 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, exp)
+	createdJob, err := h.dispatcher.Dispatch(ctx, exp)
+	if err != nil {
+		log.Printf("EXPERIMENT DISPATCH ERROR: experiment=%s error=%v", exp.ID, err)
+
+		if _, rollbackErr := h.store.UpdateStatus(
+			ctx,
+			exp.ID,
+			StatusCancelled,
+		); rollbackErr != nil {
+			log.Printf(
+				"EXPERIMENT ROLLBACK ERROR: experiment=%s error=%v",
+				exp.ID,
+				rollbackErr,
+			)
+		}
+
+		writeError(w, http.StatusServiceUnavailable, "Experiment created but job dispatch failed")
+		return
+	}
+
+	log.Printf(
+		"EXPERIMENT DISPATCHED: experiment=%s job=%s",
+		exp.ID,
+		createdJob.ID,
+	)
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"experiment": exp,
+		"job":        createdJob,
+	})
 }
 
 func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
@@ -69,6 +128,7 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	exp, err := h.store.Get(ctx, r.PathValue("id"))
+
 	if errors.Is(err, ErrNotFound) {
 		writeError(w, http.StatusNotFound, "Experiment not found")
 		return

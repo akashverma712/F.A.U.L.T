@@ -57,7 +57,6 @@ func (s *Store) Create(ctx context.Context, req CreateRequest) (*Job, error) {
 	}
 
 	j.Result = json.RawMessage(result)
-
 	return &j, nil
 }
 
@@ -80,7 +79,7 @@ func (s *Store) List(ctx context.Context) ([]Job, error) {
 		var j Job
 		var result []byte
 
-		err := rows.Scan(
+		if err := rows.Scan(
 			&j.ID,
 			&j.ExperimentID,
 			&j.AgentID,
@@ -92,13 +91,11 @@ func (s *Store) List(ctx context.Context) ([]Job, error) {
 			&j.AssignedAt,
 			&j.StartedAt,
 			&j.CompletedAt,
-		)
-		if err != nil {
+		); err != nil {
 			return nil, fmt.Errorf("scan job: %w", err)
 		}
 
 		j.Result = json.RawMessage(result)
-
 		jobs = append(jobs, j)
 	}
 
@@ -181,31 +178,91 @@ func (s *Store) Claim(ctx context.Context, agentID uuid.UUID) (*Job, error) {
 	return &j, nil
 }
 
+func updateExperimentStatus(
+	ctx context.Context,
+	tx *sql.Tx,
+	experimentID sql.NullString,
+	expectedStatus string,
+	nextStatus string,
+) error {
+	if !experimentID.Valid {
+		return nil
+	}
+
+	result, err := tx.ExecContext(ctx, `
+		UPDATE experiments
+		SET status = $1,
+		    updated_at = NOW()
+		WHERE id = $2
+		  AND status = $3
+	`, nextStatus, experimentID.String, expectedStatus)
+
+	if err != nil {
+		return fmt.Errorf("update experiment status: %w", err)
+	}
+
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+
+	if rows == 0 {
+		return fmt.Errorf(
+			"experiment %s cannot transition from %s to %s",
+			experimentID.String,
+			expectedStatus,
+			nextStatus,
+		)
+	}
+
+	return nil
+}
+
 func (s *Store) Start(
 	ctx context.Context,
 	jobID uuid.UUID,
 	agentID uuid.UUID,
 ) error {
-	res, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var experimentID sql.NullString
+
+	err = tx.QueryRowContext(ctx, `
 		UPDATE jobs
 		SET status = 'running',
 		    started_at = NOW()
 		WHERE id = $1
 		  AND agent_id = $2
 		  AND status = 'assigned'
-	`, jobID, agentID)
+		RETURNING experiment_id::text
+	`, jobID, agentID).Scan(&experimentID)
+
+	if errors.Is(err, sql.ErrNoRows) {
+		return errors.New(
+			"job not found, not assigned to this agent, or already started",
+		)
+	}
 
 	if err != nil {
 		return fmt.Errorf("start job: %w", err)
 	}
 
-	rows, err := res.RowsAffected()
-	if err != nil {
+	if err := updateExperimentStatus(
+		ctx,
+		tx,
+		experimentID,
+		"pending",
+		"running",
+	); err != nil {
 		return err
 	}
 
-	if rows == 0 {
-		return errors.New("job not found, not assigned to this agent, or already started")
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit job start: %w", err)
 	}
 
 	return nil
@@ -217,34 +274,7 @@ func (s *Store) Complete(
 	agentID uuid.UUID,
 	result json.RawMessage,
 ) error {
-	if len(result) == 0 {
-		result = json.RawMessage(`{}`)
-	}
-
-	res, err := s.db.ExecContext(ctx, `
-		UPDATE jobs
-		SET status = 'completed',
-		    result = $1,
-		    completed_at = NOW()
-		WHERE id = $2
-		  AND agent_id = $3
-		  AND status = 'running'
-	`, result, jobID, agentID)
-
-	if err != nil {
-		return fmt.Errorf("complete job: %w", err)
-	}
-
-	rows, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-
-	if rows == 0 {
-		return errors.New("job not found, not running, or not assigned to this agent")
-	}
-
-	return nil
+	return s.finish(ctx, jobID, agentID, result, "completed")
 }
 
 func (s *Store) Fail(
@@ -253,31 +283,61 @@ func (s *Store) Fail(
 	agentID uuid.UUID,
 	result json.RawMessage,
 ) error {
+	return s.finish(ctx, jobID, agentID, result, "failed")
+}
+
+func (s *Store) finish(
+	ctx context.Context,
+	jobID uuid.UUID,
+	agentID uuid.UUID,
+	result json.RawMessage,
+	nextStatus string,
+) error {
 	if len(result) == 0 {
 		result = json.RawMessage(`{}`)
 	}
 
-	res, err := s.db.ExecContext(ctx, `
-		UPDATE jobs
-		SET status = 'failed',
-		    result = $1,
-		    completed_at = NOW()
-		WHERE id = $2
-		  AND agent_id = $3
-		  AND status = 'running'
-	`, result, jobID, agentID)
-
-	if err != nil {
-		return fmt.Errorf("fail job: %w", err)
-	}
-
-	rows, err := res.RowsAffected()
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
+	defer tx.Rollback()
 
-	if rows == 0 {
-		return errors.New("job not found, not running, or not assigned to this agent")
+	var experimentID sql.NullString
+
+	err = tx.QueryRowContext(ctx, `
+		UPDATE jobs
+		SET status = $1,
+		    result = $2,
+		    completed_at = NOW()
+		WHERE id = $3
+		  AND agent_id = $4
+		  AND status = 'running'
+		RETURNING experiment_id::text
+	`, nextStatus, result, jobID, agentID).Scan(&experimentID)
+
+	if errors.Is(err, sql.ErrNoRows) {
+		return errors.New(
+			"job not found, not running, or not assigned to this agent",
+		)
+	}
+
+	if err != nil {
+		return fmt.Errorf("update job status: %w", err)
+	}
+
+	if err := updateExperimentStatus(
+		ctx,
+		tx,
+		experimentID,
+		"running",
+		nextStatus,
+	); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit job result: %w", err)
 	}
 
 	return nil

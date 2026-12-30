@@ -1,0 +1,4007 @@
+
+
+========== cmd/control-plane/main.go ==========
+
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/akashverma712/faultline/internal/agent"
+	"github.com/akashverma712/faultline/internal/api"
+	"github.com/akashverma712/faultline/internal/coordination"
+	"github.com/akashverma712/faultline/internal/database"
+	"github.com/akashverma712/faultline/internal/experiment"
+	"github.com/akashverma712/faultline/internal/job"
+)
+
+func main() {
+	ctx := context.Background()
+
+	databaseURL := os.Getenv("DATABASE_URL")
+	if databaseURL == "" {
+		log.Fatal("DATABASE_URL is not set")
+	}
+
+	db, err := database.Connect(ctx, databaseURL)
+	if err != nil {
+		log.Fatal("Database connection failed:", err)
+	}
+	defer db.Close()
+
+	if err := database.RunMigrations(ctx, db); err != nil {
+		log.Fatal("Database migrations failed:", err)
+	}
+
+	if err := db.PingContext(ctx); err != nil {
+		log.Fatal("Database ping failed:", err)
+	}
+
+	jobStore := job.NewStore(db)
+	experimentStore := experiment.NewStore(db)
+	agentStore := agent.NewStore(db)
+	scheduler := coordination.NewScheduler(agentStore, jobStore)
+	go scheduler.Run(ctx, 10*time.Second)
+
+	router := api.NewRouter(
+		experimentStore,
+		agentStore,
+		jobStore,
+	)
+
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+
+	server := &http.Server{
+		Addr:              ":" + port,
+		Handler:           router,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	serverErrors := make(chan error, 1)
+
+	go func() {
+		log.Println("FAULTLINE CONTROL PLANE")
+		log.Println("Server running on http://localhost:" + port)
+
+		serverErrors <- server.ListenAndServe()
+	}()
+
+	shutdownCtx, stop := signal.NotifyContext(
+		context.Background(),
+		os.Interrupt,
+		syscall.SIGTERM,
+	)
+	defer stop()
+
+	select {
+	case err := <-serverErrors:
+		if !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal("Server failed:", err)
+		}
+
+	case <-shutdownCtx.Done():
+		log.Println("Shutdown signal received")
+
+		timeoutCtx, cancel := context.WithTimeout(
+			context.Background(),
+			10*time.Second,
+		)
+		defer cancel()
+
+		if err := server.Shutdown(timeoutCtx); err != nil {
+			log.Println("Graceful shutdown failed:", err)
+			if closeErr := server.Close(); closeErr != nil {
+				log.Println("Server close failed:", closeErr)
+			}
+		}
+	}
+
+	log.Println("FAULTLINE CONTROL PLANE SHUTDOWN")
+}
+
+
+========== cmd/agent/main.go ==========
+
+package main
+
+import (
+	"context"
+	"log"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/akashverma712/faultline/internal/agent"
+)
+
+func main() {
+
+	controlPlane := os.Getenv("CONTROL_PLANE_URL")
+
+	if controlPlane == "" {
+		controlPlane = "http://localhost:8080"
+	}
+
+	log.Println("FAULTLINE LINUX AGENT STARTING")
+	log.Println("Connecting to Control Plane:", controlPlane)
+
+	client := agent.NewClient(controlPlane)
+
+	// Register Agent
+	id, err := client.Register()
+	if err != nil {
+		log.Fatal("Agent registration failed:", err)
+	}
+
+	log.Println("Agent registered successfully:", id)
+
+	// Graceful shutdown context
+	ctx, stop := signal.NotifyContext(
+		context.Background(),
+		os.Interrupt,
+		syscall.SIGTERM,
+	)
+	defer stop()
+
+	// Initialize Executor
+	executor := agent.NewExecutor()
+
+	// Initialize Worker
+	worker := agent.NewWorker(
+		client,
+		executor,
+		id,
+	)
+
+	// Start Worker
+	go worker.Run(ctx)
+
+	log.Println("FAULTLINE WORKER STARTED")
+	log.Println("Job polling interval: 3 seconds")
+
+	// Heartbeat
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+
+	log.Println("Heartbeat monitoring started")
+
+	for {
+		select {
+
+		case <-ctx.Done():
+			log.Println("Shutdown signal received")
+			log.Println("Stopping Faultline Agent...")
+			log.Println("FAULTLINE AGENT STOPPED")
+			return
+
+		case <-ticker.C:
+
+			if err := client.Heartbeat(id); err != nil {
+				log.Println("Heartbeat failed:", err)
+				continue
+			}
+
+			log.Println("Heartbeat sent successfully")
+		}
+	}
+}
+
+
+========== internal/api/router.go ==========
+
+package api
+
+import (
+	"net/http"
+
+	"github.com/akashverma712/faultline/internal/agent"
+	"github.com/akashverma712/faultline/internal/experiment"
+	"github.com/akashverma712/faultline/internal/job"
+	"github.com/akashverma712/faultline/internal/middleware"
+)
+
+func NewRouter(
+	store *experiment.Store,
+	agentStore *agent.Store,
+	jobStore *job.Store,
+) http.Handler {
+	mux := http.NewServeMux()
+
+	handler := experiment.NewHandler(store)
+	agentHandler := agent.NewHandler(agentStore)
+	jobHandler := job.NewHandler(jobStore)
+
+	agentHandler.RegisterRoutes(mux)
+	jobHandler.RegisterRoutes(mux)
+
+	mux.HandleFunc("POST /api/v1/experiments", handler.Create)
+	mux.HandleFunc("GET /api/v1/experiments", handler.List)
+	mux.HandleFunc("GET /api/v1/experiments/{id}", handler.Get)
+	mux.HandleFunc("PATCH /api/v1/experiments/{id}/status", handler.UpdateStatus)
+
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"status":"healthy","service":"faultline"}`))
+	})
+
+	return middleware.Logger(mux)
+}
+
+
+========== internal/experiment/model.go ==========
+
+package experiment
+
+import "time"
+
+type Status string
+
+const (
+	StatusPending   Status = "pending"
+	StatusRunning   Status = "running"
+	StatusCompleted Status = "completed"
+	StatusFailed    Status = "failed"
+	StatusCancelled Status = "cancelled"
+)
+
+type Experiment struct {
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	Description string    `json:"description"`
+	Target      string    `json:"target"`
+	FaultType   string    `json:"fault_type"`
+	Duration    int       `json:"duration_seconds"`
+	Status      Status    `json:"status"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+type CreateExperimentRequest struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Target      string `json:"target"`
+	FaultType   string `json:"fault_type"`
+	Duration    int    `json:"duration_seconds"`
+}
+
+type UpdateStatusRequest struct {
+	Status Status `json:"status"`
+}
+
+
+========== internal/experiment/store.go ==========
+
+package experiment
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+var (
+	ErrNotFound = errors.New("experiment not found")
+	ErrConflict = errors.New("invalid experiment status transition")
+)
+
+type Store struct {
+	db *sql.DB
+}
+
+func NewStore(db *sql.DB) *Store {
+	return &Store{db: db}
+}
+
+func (s *Store) Create(
+	ctx context.Context,
+	req CreateExperimentRequest,
+) (Experiment, error) {
+	now := time.Now().UTC()
+
+	exp := Experiment{
+		ID:          uuid.NewString(),
+		Name:        req.Name,
+		Description: req.Description,
+		Target:      req.Target,
+		FaultType:   req.FaultType,
+		Duration:    req.Duration,
+		Status:      StatusPending,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+
+	query := `
+		INSERT INTO experiments (
+			id, name, description, target,
+			fault_type, duration_seconds,
+			status, created_at, updated_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+	`
+
+	_, err := s.db.ExecContext(
+		ctx,
+		query,
+		exp.ID,
+		exp.Name,
+		exp.Description,
+		exp.Target,
+		exp.FaultType,
+		exp.Duration,
+		exp.Status,
+		exp.CreatedAt,
+		exp.UpdatedAt,
+	)
+
+	if err != nil {
+		return Experiment{}, fmt.Errorf("create experiment: %w", err)
+	}
+
+	return exp, nil
+}
+
+func (s *Store) List(ctx context.Context) ([]Experiment, error) {
+	query := `
+		SELECT id, name, description, target,
+		       fault_type, duration_seconds, status,
+		       created_at, updated_at
+		FROM experiments
+		ORDER BY created_at DESC
+	`
+
+	rows, err := s.db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("list experiments: %w", err)
+	}
+	defer rows.Close()
+
+	result := make([]Experiment, 0)
+
+	for rows.Next() {
+		var exp Experiment
+
+		err := rows.Scan(
+			&exp.ID,
+			&exp.Name,
+			&exp.Description,
+			&exp.Target,
+			&exp.FaultType,
+			&exp.Duration,
+			&exp.Status,
+			&exp.CreatedAt,
+			&exp.UpdatedAt,
+		)
+
+		if err != nil {
+			return nil, fmt.Errorf("scan experiment: %w", err)
+		}
+
+		result = append(result, exp)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate experiments: %w", err)
+	}
+
+	return result, nil
+}
+
+func (s *Store) Get(
+	ctx context.Context,
+	id string,
+) (Experiment, error) {
+	var exp Experiment
+
+	query := `
+		SELECT id, name, description, target,
+		       fault_type, duration_seconds, status,
+		       created_at, updated_at
+		FROM experiments
+		WHERE id = $1
+	`
+
+	err := s.db.QueryRowContext(ctx, query, id).Scan(
+		&exp.ID,
+		&exp.Name,
+		&exp.Description,
+		&exp.Target,
+		&exp.FaultType,
+		&exp.Duration,
+		&exp.Status,
+		&exp.CreatedAt,
+		&exp.UpdatedAt,
+	)
+
+	if errors.Is(err, sql.ErrNoRows) {
+		return Experiment{}, ErrNotFound
+	}
+
+	if err != nil {
+		return Experiment{}, fmt.Errorf("get experiment: %w", err)
+	}
+
+	return exp, nil
+}
+
+func (s *Store) UpdateStatus(
+	ctx context.Context,
+	id string,
+	status Status,
+) (Experiment, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Experiment{}, fmt.Errorf("begin transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	var exp Experiment
+
+	err = tx.QueryRowContext(ctx, `
+		SELECT id, name, description, target,
+		       fault_type, duration_seconds, status,
+		       created_at, updated_at
+		FROM experiments
+		WHERE id = $1
+		FOR UPDATE
+	`, id).Scan(
+		&exp.ID,
+		&exp.Name,
+		&exp.Description,
+		&exp.Target,
+		&exp.FaultType,
+		&exp.Duration,
+		&exp.Status,
+		&exp.CreatedAt,
+		&exp.UpdatedAt,
+	)
+
+	if errors.Is(err, sql.ErrNoRows) {
+		return Experiment{}, ErrNotFound
+	}
+
+	if err != nil {
+		return Experiment{}, fmt.Errorf("read experiment: %w", err)
+	}
+
+	if !validTransition(exp.Status, status) {
+		return Experiment{}, ErrConflict
+	}
+
+	exp.Status = status
+	exp.UpdatedAt = time.Now().UTC()
+
+	_, err = tx.ExecContext(ctx, `
+		UPDATE experiments
+		SET status = $1, updated_at = $2
+		WHERE id = $3
+	`, exp.Status, exp.UpdatedAt, exp.ID)
+
+	if err != nil {
+		return Experiment{}, fmt.Errorf("update experiment: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return Experiment{}, fmt.Errorf("commit transaction: %w", err)
+	}
+
+	return exp, nil
+}
+
+func validTransition(current, next Status) bool {
+	switch current {
+	case StatusPending:
+		return next == StatusRunning || next == StatusCancelled
+
+	case StatusRunning:
+		return next == StatusCompleted ||
+			next == StatusFailed ||
+			next == StatusCancelled
+
+	default:
+		return false
+	}
+}
+
+
+========== internal/experiment/handler.go ==========
+
+package experiment
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+)
+
+type Handler struct {
+	store *Store
+}
+
+func NewHandler(store *Store) *Handler {
+	return &Handler{store: store}
+}
+
+func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
+	var req CreateExperimentRequest
+
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON")
+		return
+	}
+
+	req.Name = strings.TrimSpace(req.Name)
+	req.Target = strings.TrimSpace(req.Target)
+	req.FaultType = strings.TrimSpace(req.FaultType)
+
+	if req.Name == "" || req.Target == "" || req.FaultType == "" {
+		writeError(w, http.StatusBadRequest, "Name, target and fault_type are required")
+		return
+	}
+
+	if req.Duration <= 0 || req.Duration > 3600 {
+		writeError(w, http.StatusBadRequest, "Duration must be between 1 and 3600 seconds")
+		return
+	}
+
+	ctx, cancel := contextWithTimeout(r)
+	defer cancel()
+
+	exp, err := h.store.Create(ctx, req)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to create experiment")
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, exp)
+}
+
+func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := contextWithTimeout(r)
+	defer cancel()
+
+	experiments, err := h.store.List(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to list experiments")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, experiments)
+}
+
+func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := contextWithTimeout(r)
+	defer cancel()
+
+	exp, err := h.store.Get(ctx, r.PathValue("id"))
+	if errors.Is(err, ErrNotFound) {
+		writeError(w, http.StatusNotFound, "Experiment not found")
+		return
+	}
+
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to get experiment")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, exp)
+}
+
+func (h *Handler) UpdateStatus(w http.ResponseWriter, r *http.Request) {
+	var req UpdateStatusRequest
+
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "Invalid JSON")
+		return
+	}
+
+	switch req.Status {
+	case StatusRunning, StatusCompleted, StatusFailed, StatusCancelled:
+	default:
+		writeError(w, http.StatusBadRequest, "Invalid status")
+		return
+	}
+
+	ctx, cancel := contextWithTimeout(r)
+	defer cancel()
+
+	exp, err := h.store.UpdateStatus(ctx, r.PathValue("id"), req.Status)
+
+	if errors.Is(err, ErrNotFound) {
+		writeError(w, http.StatusNotFound, "Experiment not found")
+		return
+	}
+
+	if errors.Is(err, ErrConflict) {
+		writeError(w, http.StatusConflict, "Invalid status transition")
+		return
+	}
+
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to update experiment")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, exp)
+}
+
+func contextWithTimeout(r *http.Request) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(r.Context(), 5*time.Second)
+}
+
+func writeJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(data)
+}
+
+func writeError(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, map[string]string{"error": message})
+}
+
+
+========== internal/experiment/orchestrator.go ==========
+
+package experiment
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+type AgentTarget struct {
+	AgentID string `json:"agent_id"`
+	JobID   string `json:"job_id"`
+}
+
+type AgentResult struct {
+	AgentID   string    `json:"agent_id"`
+	JobID     string    `json:"job_id"`
+	Status    Status    `json:"status"`
+	Error     string    `json:"error,omitempty"`
+	StartedAt time.Time `json:"started_at"`
+	EndedAt   time.Time `json:"ended_at"`
+}
+
+type ExperimentRun struct {
+	ID        string        `json:"id"`
+	Status    Status        `json:"status"`
+	Targets   []AgentTarget `json:"targets"`
+	Results   []AgentResult `json:"results"`
+	CreatedAt time.Time     `json:"created_at"`
+	StartedAt time.Time     `json:"started_at"`
+	EndedAt   time.Time     `json:"ended_at"`
+}
+
+type AgentExecutor interface {
+	Execute(ctx context.Context, target AgentTarget) error
+}
+
+type Orchestrator struct {
+	mu        sync.RWMutex
+	executors map[string]AgentExecutor
+	runs      map[string]*ExperimentRun
+	cancel    map[string]context.CancelFunc
+	semaphore chan struct{}
+}
+
+func NewOrchestrator(maxConcurrent int) *Orchestrator {
+	if maxConcurrent <= 0 {
+		maxConcurrent = 10
+	}
+
+	return &Orchestrator{
+		executors: make(map[string]AgentExecutor),
+		runs:      make(map[string]*ExperimentRun),
+		cancel:    make(map[string]context.CancelFunc),
+		semaphore: make(chan struct{}, maxConcurrent),
+	}
+}
+
+func (o *Orchestrator) RegisterAgent(
+	id string,
+	executor AgentExecutor,
+) error {
+	if id == "" || executor == nil {
+		return errors.New("agent id and executor are required")
+	}
+
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	o.executors[id] = executor
+
+	return nil
+}
+
+func (o *Orchestrator) Create(
+	targets []AgentTarget,
+) (*ExperimentRun, error) {
+	if len(targets) == 0 {
+		return nil, errors.New("at least one agent target is required")
+	}
+
+	seen := make(map[string]bool)
+
+	for _, target := range targets {
+		if target.AgentID == "" || target.JobID == "" {
+			return nil, errors.New("agent id and job id are required")
+		}
+
+		if seen[target.JobID] {
+			return nil, errors.New("duplicate job id")
+		}
+
+		seen[target.JobID] = true
+	}
+
+	run := &ExperimentRun{
+		ID:        uuid.NewString(),
+		Status:    StatusPending,
+		Targets:   append([]AgentTarget(nil), targets...),
+		Results:   make([]AgentResult, 0, len(targets)),
+		CreatedAt: time.Now().UTC(),
+	}
+
+	o.mu.Lock()
+	o.runs[run.ID] = run
+	o.mu.Unlock()
+
+	return cloneRun(run), nil
+}
+
+func (o *Orchestrator) Start(
+	parent context.Context,
+	id string,
+) error {
+	if parent == nil {
+		parent = context.Background()
+	}
+
+	o.mu.Lock()
+
+	run, exists := o.runs[id]
+
+	if !exists {
+		o.mu.Unlock()
+		return ErrNotFound
+	}
+
+	if run.Status != StatusPending {
+		o.mu.Unlock()
+		return ErrConflict
+	}
+
+	executors := make(map[string]AgentExecutor)
+
+	for _, target := range run.Targets {
+		executor := o.executors[target.AgentID]
+
+		if executor == nil {
+			o.mu.Unlock()
+			return errors.New(
+				"executor not registered for agent: " + target.AgentID,
+			)
+		}
+
+		executors[target.AgentID] = executor
+	}
+
+	ctx, cancel := context.WithCancel(parent)
+
+	o.cancel[id] = cancel
+
+	run.Status = StatusRunning
+	run.StartedAt = time.Now().UTC()
+
+	o.mu.Unlock()
+
+	go o.execute(ctx, id, executors)
+
+	return nil
+}
+
+func (o *Orchestrator) execute(
+	ctx context.Context,
+	id string,
+	executors map[string]AgentExecutor,
+) {
+	o.mu.RLock()
+
+	run := o.runs[id]
+
+	if run == nil {
+		o.mu.RUnlock()
+		return
+	}
+
+	targets := append([]AgentTarget(nil), run.Targets...)
+
+	o.mu.RUnlock()
+
+	var wg sync.WaitGroup
+
+	for _, target := range targets {
+		wg.Add(1)
+
+		go func(target AgentTarget) {
+			defer wg.Done()
+
+			now := time.Now().UTC()
+
+			select {
+			case o.semaphore <- struct{}{}:
+				defer func() {
+					<-o.semaphore
+				}()
+
+			case <-ctx.Done():
+				o.addResult(id, AgentResult{
+					AgentID: target.AgentID,
+					JobID:   target.JobID,
+					Status:  StatusCancelled,
+					EndedAt: time.Now().UTC(),
+				})
+				return
+			}
+
+			if err := ctx.Err(); err != nil {
+				o.addResult(id, AgentResult{
+					AgentID:   target.AgentID,
+					JobID:     target.JobID,
+					Status:    StatusCancelled,
+					StartedAt: now,
+					EndedAt:   time.Now().UTC(),
+				})
+				return
+			}
+
+			started := time.Now().UTC()
+
+			executor := executors[target.AgentID]
+
+			err := executor.Execute(ctx, target)
+
+			result := AgentResult{
+				AgentID:   target.AgentID,
+				JobID:     target.JobID,
+				Status:    StatusCompleted,
+				StartedAt: started,
+				EndedAt:   time.Now().UTC(),
+			}
+
+			if err != nil {
+				result.Status = StatusFailed
+				result.Error = err.Error()
+			}
+
+			if ctx.Err() != nil {
+				result.Status = StatusCancelled
+			}
+
+			o.addResult(id, result)
+
+		}(target)
+	}
+
+	wg.Wait()
+
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	run = o.runs[id]
+
+	if run == nil {
+		return
+	}
+
+	switch {
+	case ctx.Err() != nil:
+		run.Status = StatusCancelled
+
+	default:
+		run.Status = StatusCompleted
+
+		for _, result := range run.Results {
+			if result.Status == StatusFailed {
+				run.Status = StatusFailed
+				break
+			}
+		}
+	}
+
+	run.EndedAt = time.Now().UTC()
+
+	if cancel := o.cancel[id]; cancel != nil {
+		delete(o.cancel, id)
+		cancel()
+	}
+}
+
+func (o *Orchestrator) addResult(
+	id string,
+	result AgentResult,
+) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	run := o.runs[id]
+
+	if run == nil {
+		return
+	}
+
+	run.Results = append(run.Results, result)
+}
+
+func (o *Orchestrator) Cancel(id string) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	run := o.runs[id]
+
+	if run == nil {
+		return ErrNotFound
+	}
+
+	cancel := o.cancel[id]
+
+	if run.Status != StatusRunning || cancel == nil {
+		return ErrConflict
+	}
+
+	cancel()
+
+	return nil
+}
+
+func (o *Orchestrator) Get(
+	id string,
+) (*ExperimentRun, error) {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+
+	run := o.runs[id]
+
+	if run == nil {
+		return nil, ErrNotFound
+	}
+
+	return cloneRun(run), nil
+}
+
+func (o *Orchestrator) List() []ExperimentRun {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+
+	runs := make([]ExperimentRun, 0, len(o.runs))
+
+	for _, run := range o.runs {
+		runs = append(runs, *cloneRun(run))
+	}
+
+	return runs
+}
+
+func cloneRun(run *ExperimentRun) *ExperimentRun {
+	if run == nil {
+		return nil
+	}
+
+	copyRun := *run
+
+	copyRun.Targets = append(
+		[]AgentTarget(nil),
+		run.Targets...,
+	)
+
+	copyRun.Results = append(
+		[]AgentResult(nil),
+		run.Results...,
+	)
+
+	return &copyRun
+}
+
+
+========== internal/experiment/orchestrator_test.go ==========
+
+package experiment
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type mockExecutor struct {
+	err     error
+	delay   time.Duration
+	started chan struct{}
+}
+
+func (m mockExecutor) Execute(
+	ctx context.Context,
+	target AgentTarget,
+) error {
+	if m.started != nil {
+		select {
+		case m.started <- struct{}{}:
+		default:
+		}
+	}
+
+	if m.delay > 0 {
+		timer := time.NewTimer(m.delay)
+		defer timer.Stop()
+
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	return m.err
+}
+
+func waitForStatus(
+	t *testing.T,
+	o *Orchestrator,
+	id string,
+	expected Status,
+) *ExperimentRun {
+	t.Helper()
+
+	deadline := time.Now().Add(3 * time.Second)
+
+	for time.Now().Before(deadline) {
+		run, err := o.Get(id)
+
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if run.Status == expected {
+			return run
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	run, _ := o.Get(id)
+
+	t.Fatalf(
+		"expected status %s, got %s",
+		expected,
+		run.Status,
+	)
+
+	return nil
+}
+
+func TestOrchestratorExecution(t *testing.T) {
+	o := NewOrchestrator(2)
+
+	if err := o.RegisterAgent("agent-1", mockExecutor{}); err != nil {
+		t.Fatal(err)
+	}
+
+	run, err := o.Create([]AgentTarget{
+		{AgentID: "agent-1", JobID: "job-1"},
+	})
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := o.Start(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	current := waitForStatus(
+		t,
+		o,
+		run.ID,
+		StatusCompleted,
+	)
+
+	if len(current.Results) != 1 {
+		t.Fatalf(
+			"expected 1 result, got %d",
+			len(current.Results),
+		)
+	}
+
+	if current.Results[0].Status != StatusCompleted {
+		t.Fatalf("expected completed result")
+	}
+}
+
+func TestOrchestratorFailure(t *testing.T) {
+	o := NewOrchestrator(1)
+
+	_ = o.RegisterAgent("agent-1", mockExecutor{
+		err: errors.New("injected failure"),
+	})
+
+	run, err := o.Create([]AgentTarget{
+		{AgentID: "agent-1", JobID: "job-1"},
+	})
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := o.Start(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	current := waitForStatus(
+		t,
+		o,
+		run.ID,
+		StatusFailed,
+	)
+
+	if current.Results[0].Error != "injected failure" {
+		t.Fatalf("unexpected error: %s", current.Results[0].Error)
+	}
+}
+
+func TestOrchestratorCancellation(t *testing.T) {
+	o := NewOrchestrator(2)
+
+	started := make(chan struct{}, 1)
+
+	_ = o.RegisterAgent("agent-1", mockExecutor{
+		delay:   5 * time.Second,
+		started: started,
+	})
+
+	run, err := o.Create([]AgentTarget{
+		{AgentID: "agent-1", JobID: "job-1"},
+	})
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := o.Start(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("executor did not start")
+	}
+
+	if err := o.Cancel(run.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	current := waitForStatus(
+		t,
+		o,
+		run.ID,
+		StatusCancelled,
+	)
+
+	if len(current.Results) != 1 {
+		t.Fatalf("expected 1 result, got %d", len(current.Results))
+	}
+
+	if current.Results[0].Status != StatusCancelled {
+		t.Fatalf("expected cancelled result")
+	}
+}
+
+func TestOrchestratorDuplicateJob(t *testing.T) {
+	o := NewOrchestrator(2)
+
+	_, err := o.Create([]AgentTarget{
+		{AgentID: "agent-1", JobID: "job-1"},
+		{AgentID: "agent-2", JobID: "job-1"},
+	})
+
+	if err == nil {
+		t.Fatal("expected duplicate job error")
+	}
+}
+
+func TestOrchestratorMissingExecutor(t *testing.T) {
+	o := NewOrchestrator(2)
+
+	run, err := o.Create([]AgentTarget{
+		{AgentID: "agent-1", JobID: "job-1"},
+	})
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := o.Start(context.Background(), run.ID); err == nil {
+		t.Fatal("expected missing executor error")
+	}
+}
+
+func TestOrchestratorConcurrentExecution(t *testing.T) {
+	const total = 10
+
+	var active atomic.Int32
+	var maximum atomic.Int32
+
+	executor := concurrentMockExecutor{
+		active:  &active,
+		maximum: &maximum,
+	}
+
+	o := NewOrchestrator(3)
+
+	for i := 0; i < total; i++ {
+		agentID := "agent-" + string(rune('A'+i))
+
+		if err := o.RegisterAgent(agentID, executor); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	targets := make([]AgentTarget, 0, total)
+
+	for i := 0; i < total; i++ {
+		targets = append(targets, AgentTarget{
+			AgentID: "agent-" + string(rune('A'+i)),
+			JobID:   "job-" + string(rune('A'+i)),
+		})
+	}
+
+	run, err := o.Create(targets)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := o.Start(context.Background(), run.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	current := waitForStatus(
+		t,
+		o,
+		run.ID,
+		StatusCompleted,
+	)
+
+	if len(current.Results) != total {
+		t.Fatalf(
+			"expected %d results, got %d",
+			total,
+			len(current.Results),
+		)
+	}
+
+	if maximum.Load() > 3 {
+		t.Fatalf(
+			"concurrency limit exceeded: %d",
+			maximum.Load(),
+		)
+	}
+}
+
+type concurrentMockExecutor struct {
+	active  *atomic.Int32
+	maximum *atomic.Int32
+}
+
+func (m concurrentMockExecutor) Execute(
+	ctx context.Context,
+	target AgentTarget,
+) error {
+	current := m.active.Add(1)
+	defer m.active.Add(-1)
+
+	for {
+		old := m.maximum.Load()
+
+		if current <= old {
+			break
+		}
+
+		if m.maximum.CompareAndSwap(old, current) {
+			break
+		}
+	}
+
+	timer := time.NewTimer(50 * time.Millisecond)
+	defer timer.Stop()
+
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestOrchestratorGetReturnsCopy(t *testing.T) {
+	o := NewOrchestrator(2)
+
+	run, err := o.Create([]AgentTarget{
+		{AgentID: "agent-1", JobID: "job-1"},
+	})
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	run.Targets[0].JobID = "modified"
+
+	current, err := o.Get(run.ID)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if current.Targets[0].JobID != "job-1" {
+		t.Fatal("internal run was modified through returned pointer")
+	}
+}
+
+
+========== internal/experiment/job_dispatcher.go ==========
+
+package experiment
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"github.com/akashverma712/faultline/internal/job"
+	"github.com/google/uuid"
+)
+
+var ErrInvalidExperimentID = errors.New("invalid experiment ID")
+
+type JobCreator interface {
+	Create(ctx context.Context, req job.CreateRequest) (*job.Job, error)
+}
+
+type JobDispatcher struct {
+	store JobCreator
+}
+
+type FaultJobPayload struct {
+	ExperimentID string `json:"experiment_id"`
+	Name         string `json:"name"`
+	Target       string `json:"target"`
+	FaultType    string `json:"fault_type"`
+	Duration     int    `json:"duration"`
+}
+
+func NewJobDispatcher(store JobCreator) *JobDispatcher {
+	return &JobDispatcher{store: store}
+}
+
+func (d *JobDispatcher) Dispatch(ctx context.Context, exp Experiment) (*job.Job, error) {
+	if d.store == nil {
+		return nil, errors.New("job store is not configured")
+	}
+
+	if _, err := uuid.Parse(exp.ID); err != nil {
+		return nil, ErrInvalidExperimentID
+	}
+
+	if exp.Status != StatusPending {
+		return nil, fmt.Errorf("experiment must be pending")
+	}
+
+	if exp.Target == "" || exp.FaultType == "" {
+		return nil, errors.New("target and fault type are required")
+	}
+
+	if exp.Duration < 1 || exp.Duration > 300 {
+		return nil, errors.New("duration must be between 1 and 300 seconds")
+	}
+
+	payload := FaultJobPayload{
+		ExperimentID: exp.ID,
+		Name:         exp.Name,
+		Target:       exp.Target,
+		FaultType:    exp.FaultType,
+		Duration:     exp.Duration,
+	}
+
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("marshal fault payload: %w", err)
+	}
+
+	experimentID, err := uuid.Parse(exp.ID)
+	if err != nil {
+		return nil, ErrInvalidExperimentID
+	}
+
+	created, err := d.store.Create(ctx, job.CreateRequest{
+		ExperimentID: &experimentID,
+		JobType:      "fault_injection",
+		Payload:      data,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("dispatch fault job: %w", err)
+	}
+
+	return created, nil
+}
+
+
+========== internal/experiment/job_dispatcher_test.go ==========
+
+package experiment
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+
+	"github.com/akashverma712/faultline/internal/job"
+)
+
+type mockJobCreator struct {
+	request job.CreateRequest
+	result  *job.Job
+	err     error
+	calls   int
+}
+
+func (m *mockJobCreator) Create(
+	ctx context.Context,
+	req job.CreateRequest,
+) (*job.Job, error) {
+	m.calls++
+	m.request = req
+
+	if m.err != nil {
+		return nil, m.err
+	}
+
+	return m.result, nil
+}
+
+func TestJobDispatcherDispatch(t *testing.T) {
+	store := &mockJobCreator{
+		result: &job.Job{
+			JobType: "fault_injection",
+			Status:  job.StatusQueued,
+		},
+	}
+
+	dispatcher := NewJobDispatcher(store)
+
+	exp := Experiment{
+		ID:        "550e8400-e29b-41d4-a716-446655440000",
+		Name:      "CPU experiment",
+		Target:    "agent-group-1",
+		FaultType: "cpu",
+		Duration:  30,
+		Status:    StatusPending,
+	}
+
+	created, err := dispatcher.Dispatch(context.Background(), exp)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if created == nil {
+		t.Fatal("expected created job")
+	}
+
+	if store.calls != 1 {
+		t.Fatalf("expected 1 create call, got %d", store.calls)
+	}
+
+	if store.request.JobType != "fault_injection" {
+		t.Fatalf("unexpected job type: %s", store.request.JobType)
+	}
+
+	if store.request.ExperimentID == nil {
+		t.Fatal("expected experiment ID")
+	}
+
+	var payload FaultJobPayload
+
+	if err := json.Unmarshal(store.request.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+
+	if payload.FaultType != "cpu" {
+		t.Fatalf("unexpected fault type: %s", payload.FaultType)
+	}
+
+	if payload.Duration != 30 {
+		t.Fatalf("unexpected duration: %d", payload.Duration)
+	}
+}
+
+func TestJobDispatcherInvalidExperiment(t *testing.T) {
+	store := &mockJobCreator{}
+	dispatcher := NewJobDispatcher(store)
+
+	_, err := dispatcher.Dispatch(
+		context.Background(),
+		Experiment{
+			ID: "invalid-id",
+		},
+	)
+
+	if !errors.Is(err, ErrInvalidExperimentID) {
+		t.Fatalf("expected invalid experiment ID, got %v", err)
+	}
+
+	if store.calls != 0 {
+		t.Fatal("job should not be created")
+	}
+}
+
+func TestJobDispatcherStoreFailure(t *testing.T) {
+	store := &mockJobCreator{
+		err: errors.New("database unavailable"),
+	}
+
+	dispatcher := NewJobDispatcher(store)
+
+	_, err := dispatcher.Dispatch(
+		context.Background(),
+		Experiment{
+			ID:        "550e8400-e29b-41d4-a716-446655440000",
+			Name:      "CPU experiment",
+			Target:    "agent-group-1",
+			FaultType: "cpu",
+			Duration:  30,
+			Status:    StatusPending,
+		},
+	)
+
+	if err == nil {
+		t.Fatal("expected database error")
+	}
+}
+
+
+========== internal/job/model.go ==========
+
+package job
+
+import (
+	"encoding/json"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+type JobStatus string
+
+const (
+	StatusQueued    JobStatus = "queued"
+	StatusAssigned  JobStatus = "assigned"
+	StatusRunning   JobStatus = "running"
+	StatusCompleted JobStatus = "completed"
+	StatusFailed    JobStatus = "failed"
+)
+
+type Job struct {
+	ID           uuid.UUID       `json:"id"`
+	ExperimentID *uuid.UUID      `json:"experiment_id,omitempty"`
+	AgentID      *uuid.UUID      `json:"agent_id,omitempty"`
+	JobType      string          `json:"job_type"`
+	Payload      json.RawMessage `json:"payload"`
+	Status       JobStatus       `json:"status"`
+	Result       json.RawMessage `json:"result,omitempty"`
+	CreatedAt    time.Time       `json:"created_at"`
+	AssignedAt   *time.Time      `json:"assigned_at,omitempty"`
+	StartedAt    *time.Time      `json:"started_at,omitempty"`
+	CompletedAt  *time.Time      `json:"completed_at,omitempty"`
+}
+
+type CreateRequest struct {
+	ExperimentID *uuid.UUID      `json:"experiment_id"`
+	JobType      string          `json:"job_type"`
+	Payload      json.RawMessage `json:"payload"`
+}
+
+type ResultRequest struct {
+	Result json.RawMessage `json:"result"`
+}
+
+
+========== internal/job/store.go ==========
+
+package job
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"github.com/google/uuid"
+)
+
+var ErrNoJobsAvailable = errors.New("no jobs available")
+
+type Store struct {
+	db *sql.DB
+}
+
+func NewStore(db *sql.DB) *Store {
+	return &Store{db: db}
+}
+
+func (s *Store) Create(ctx context.Context, req CreateRequest) (*Job, error) {
+	if len(req.Payload) == 0 {
+		req.Payload = json.RawMessage(`{}`)
+	}
+
+	var j Job
+	var result []byte
+
+	err := s.db.QueryRowContext(ctx, `
+		INSERT INTO jobs (experiment_id, job_type, payload)
+		VALUES ($1, $2, $3)
+		RETURNING id, experiment_id, agent_id, job_type,
+		          payload, status, result, created_at,
+		          assigned_at, started_at, completed_at
+	`,
+		req.ExperimentID,
+		req.JobType,
+		req.Payload,
+	).Scan(
+		&j.ID,
+		&j.ExperimentID,
+		&j.AgentID,
+		&j.JobType,
+		&j.Payload,
+		&j.Status,
+		&result,
+		&j.CreatedAt,
+		&j.AssignedAt,
+		&j.StartedAt,
+		&j.CompletedAt,
+	)
+
+	if err != nil {
+		return nil, fmt.Errorf("create job: %w", err)
+	}
+
+	j.Result = json.RawMessage(result)
+
+	return &j, nil
+}
+
+func (s *Store) List(ctx context.Context) ([]Job, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, experiment_id, agent_id, job_type,
+		       payload, status, result, created_at,
+		       assigned_at, started_at, completed_at
+		FROM jobs
+		ORDER BY created_at DESC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("list jobs: %w", err)
+	}
+	defer rows.Close()
+
+	var jobs []Job
+
+	for rows.Next() {
+		var j Job
+		var result []byte
+
+		err := rows.Scan(
+			&j.ID,
+			&j.ExperimentID,
+			&j.AgentID,
+			&j.JobType,
+			&j.Payload,
+			&j.Status,
+			&result,
+			&j.CreatedAt,
+			&j.AssignedAt,
+			&j.StartedAt,
+			&j.CompletedAt,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("scan job: %w", err)
+		}
+
+		j.Result = json.RawMessage(result)
+
+		jobs = append(jobs, j)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate jobs: %w", err)
+	}
+
+	return jobs, nil
+}
+
+func (s *Store) Claim(ctx context.Context, agentID uuid.UUID) (*Job, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	var agentStatus string
+
+	err = tx.QueryRowContext(ctx, `
+		SELECT status FROM agents WHERE id = $1
+	`, agentID).Scan(&agentStatus)
+
+	if err != nil {
+		return nil, fmt.Errorf("find agent: %w", err)
+	}
+
+	if agentStatus != "online" {
+		return nil, errors.New("agent is not online")
+	}
+
+	var j Job
+	var result []byte
+
+	err = tx.QueryRowContext(ctx, `
+		WITH next_job AS (
+			SELECT id
+			FROM jobs
+			WHERE status = 'queued'
+			ORDER BY created_at ASC
+			FOR UPDATE SKIP LOCKED
+			LIMIT 1
+		)
+		UPDATE jobs
+		SET agent_id = $1,
+		    status = 'assigned',
+		    assigned_at = NOW()
+		WHERE id = (SELECT id FROM next_job)
+		RETURNING id, experiment_id, agent_id, job_type,
+		          payload, status, result, created_at,
+		          assigned_at, started_at, completed_at
+	`, agentID).Scan(
+		&j.ID,
+		&j.ExperimentID,
+		&j.AgentID,
+		&j.JobType,
+		&j.Payload,
+		&j.Status,
+		&result,
+		&j.CreatedAt,
+		&j.AssignedAt,
+		&j.StartedAt,
+		&j.CompletedAt,
+	)
+
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNoJobsAvailable
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("claim job: %w", err)
+	}
+
+	j.Result = json.RawMessage(result)
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+
+	return &j, nil
+}
+
+func (s *Store) Start(
+	ctx context.Context,
+	jobID uuid.UUID,
+	agentID uuid.UUID,
+) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE jobs
+		SET status = 'running',
+		    started_at = NOW()
+		WHERE id = $1
+		  AND agent_id = $2
+		  AND status = 'assigned'
+	`, jobID, agentID)
+
+	if err != nil {
+		return fmt.Errorf("start job: %w", err)
+	}
+
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+
+	if rows == 0 {
+		return errors.New("job not found, not assigned to this agent, or already started")
+	}
+
+	return nil
+}
+
+func (s *Store) Complete(
+	ctx context.Context,
+	jobID uuid.UUID,
+	agentID uuid.UUID,
+	result json.RawMessage,
+) error {
+	if len(result) == 0 {
+		result = json.RawMessage(`{}`)
+	}
+
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE jobs
+		SET status = 'completed',
+		    result = $1,
+		    completed_at = NOW()
+		WHERE id = $2
+		  AND agent_id = $3
+		  AND status = 'running'
+	`, result, jobID, agentID)
+
+	if err != nil {
+		return fmt.Errorf("complete job: %w", err)
+	}
+
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+
+	if rows == 0 {
+		return errors.New("job not found, not running, or not assigned to this agent")
+	}
+
+	return nil
+}
+
+func (s *Store) Fail(
+	ctx context.Context,
+	jobID uuid.UUID,
+	agentID uuid.UUID,
+	result json.RawMessage,
+) error {
+	if len(result) == 0 {
+		result = json.RawMessage(`{}`)
+	}
+
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE jobs
+		SET status = 'failed',
+		    result = $1,
+		    completed_at = NOW()
+		WHERE id = $2
+		  AND agent_id = $3
+		  AND status = 'running'
+	`, result, jobID, agentID)
+
+	if err != nil {
+		return fmt.Errorf("fail job: %w", err)
+	}
+
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+
+	if rows == 0 {
+		return errors.New("job not found, not running, or not assigned to this agent")
+	}
+
+	return nil
+}
+
+
+========== internal/job/handler.go ==========
+
+package job
+
+import (
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+
+	"github.com/google/uuid"
+)
+
+type Handler struct {
+	store *Store
+}
+
+func NewHandler(store *Store) *Handler {
+	return &Handler{store: store}
+}
+
+func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("POST /api/v1/jobs", h.Create)
+	mux.HandleFunc("GET /api/v1/jobs", h.List)
+	mux.HandleFunc("POST /api/v1/agents/{id}/jobs/claim", h.Claim)
+	mux.HandleFunc("POST /api/v1/jobs/{id}/start", h.Start)
+	mux.HandleFunc("POST /api/v1/jobs/{id}/complete", h.Complete)
+	mux.HandleFunc("POST /api/v1/jobs/{id}/fail", h.Fail)
+}
+
+func respondJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(data)
+}
+
+func parseUUID(value string) (uuid.UUID, error) {
+	return uuid.Parse(value)
+}
+
+func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
+	var req CreateRequest
+
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Invalid JSON", http.StatusBadRequest)
+		return
+	}
+
+	switch req.JobType {
+	case "health_check", "cpu_stress", "memory_stress", "fault_injection":
+	default:
+		http.Error(w, "Unsupported job type", http.StatusBadRequest)
+		return
+	}
+
+	if len(req.Payload) == 0 {
+		req.Payload = json.RawMessage(`{}`)
+	}
+
+	if !json.Valid(req.Payload) {
+		http.Error(w, "Invalid payload JSON", http.StatusBadRequest)
+		return
+	}
+
+	if req.JobType == "fault_injection" {
+		var payload struct {
+			ExperimentID string `json:"experiment_id"`
+			Target       string `json:"target"`
+			FaultType    string `json:"fault_type"`
+			Duration     int    `json:"duration"`
+		}
+
+		if err := json.Unmarshal(req.Payload, &payload); err != nil {
+			http.Error(w, "Invalid fault payload", http.StatusBadRequest)
+			return
+		}
+
+		if payload.ExperimentID == "" || payload.Target == "" || payload.FaultType == "" {
+			http.Error(w, "experiment_id, target and fault_type are required", http.StatusBadRequest)
+			return
+		}
+
+		if _, err := uuid.Parse(payload.ExperimentID); err != nil {
+			http.Error(w, "Invalid experiment_id", http.StatusBadRequest)
+			return
+		}
+
+		if payload.Duration < 1 || payload.Duration > 300 {
+			http.Error(w, "duration must be between 1 and 300 seconds", http.StatusBadRequest)
+			return
+		}
+	}
+
+	j, err := h.store.Create(r.Context(), req)
+	if err != nil {
+		log.Printf("JOB CREATION ERROR: %v", err)
+		http.Error(w, "Failed to create job", http.StatusInternalServerError)
+		return
+	}
+
+	respondJSON(w, http.StatusCreated, j)
+}
+
+func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
+	jobs, err := h.store.List(r.Context())
+	if err != nil {
+		http.Error(w, "Failed to fetch jobs", http.StatusInternalServerError)
+		return
+	}
+
+	respondJSON(w, http.StatusOK, jobs)
+}
+
+func (h *Handler) Claim(w http.ResponseWriter, r *http.Request) {
+	agentID, err := parseUUID(r.PathValue("id"))
+	if err != nil {
+		http.Error(w, "Invalid agent ID", http.StatusBadRequest)
+		return
+	}
+
+	j, err := h.store.Claim(r.Context(), agentID)
+	if err != nil {
+		if errors.Is(err, ErrNoJobsAvailable) {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+
+		http.Error(w, "Failed to claim job", http.StatusConflict)
+		return
+	}
+
+	respondJSON(w, http.StatusOK, j)
+}
+
+func (h *Handler) Start(w http.ResponseWriter, r *http.Request) {
+	jobID, err := parseUUID(r.PathValue("id"))
+	if err != nil {
+		http.Error(w, "Invalid job ID", http.StatusBadRequest)
+		return
+	}
+
+	var req struct {
+		AgentID uuid.UUID `json:"agent_id"`
+	}
+
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Invalid JSON", http.StatusBadRequest)
+		return
+	}
+
+	if req.AgentID == uuid.Nil {
+		http.Error(w, "agent_id is required", http.StatusBadRequest)
+		return
+	}
+
+	if err := h.store.Start(r.Context(), jobID, req.AgentID); err != nil {
+		http.Error(w, "Failed to start job", http.StatusConflict)
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) Complete(w http.ResponseWriter, r *http.Request) {
+	h.updateResult(w, r, true)
+}
+
+func (h *Handler) Fail(w http.ResponseWriter, r *http.Request) {
+	h.updateResult(w, r, false)
+}
+
+func (h *Handler) updateResult(w http.ResponseWriter, r *http.Request, completed bool) {
+	jobID, err := parseUUID(r.PathValue("id"))
+	if err != nil {
+		http.Error(w, "Invalid job ID", http.StatusBadRequest)
+		return
+	}
+
+	var req struct {
+		AgentID uuid.UUID       `json:"agent_id"`
+		Result  json.RawMessage `json:"result"`
+	}
+
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Invalid JSON", http.StatusBadRequest)
+		return
+	}
+
+	if req.AgentID == uuid.Nil {
+		http.Error(w, "agent_id is required", http.StatusBadRequest)
+		return
+	}
+
+	if len(req.Result) == 0 {
+		req.Result = json.RawMessage(`{}`)
+	}
+
+	if !json.Valid(req.Result) {
+		http.Error(w, "Invalid result JSON", http.StatusBadRequest)
+		return
+	}
+
+	if completed {
+		err = h.store.Complete(r.Context(), jobID, req.AgentID, req.Result)
+	} else {
+		err = h.store.Fail(r.Context(), jobID, req.AgentID, req.Result)
+	}
+
+	if err != nil {
+		http.Error(w, "Failed to update job", http.StatusConflict)
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+
+========== internal/job/recovery.go ==========
+
+package job
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"time"
+)
+
+func (s *Store) RequeueStale(ctx context.Context, timeout time.Duration) (int64, error) {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE jobs
+		SET status = 'queued',
+		    agent_id = NULL,
+		    assigned_at = NULL,
+		    started_at = NULL
+		WHERE status IN ('assigned', 'running')
+		  AND agent_id IN (
+		      SELECT id
+		      FROM agents
+		      WHERE status = 'offline'
+		         OR last_heartbeat < NOW() - ($1 * INTERVAL '1 second')
+		  )
+	`, timeout.Seconds())
+
+	if err != nil {
+		return 0, fmt.Errorf("requeue stale jobs: %w", err)
+	}
+
+	count, err := result.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+
+	return count, nil
+}
+
+var _ interface {
+	RequeueStale(context.Context, time.Duration) (int64, error)
+} = (*Store)(nil)
+
+var _ = sql.ErrNoRows
+
+
+========== internal/coordination/scheduler.go ==========
+
+package coordination
+
+import (
+	"context"
+	"log"
+	"time"
+
+	"github.com/akashverma712/faultline/internal/agent"
+	"github.com/akashverma712/faultline/internal/job"
+)
+
+type Scheduler struct {
+	agents *agent.Store
+	jobs   *job.Store
+}
+
+func NewScheduler(agents *agent.Store, jobs *job.Store) *Scheduler {
+	return &Scheduler{
+		agents: agents,
+		jobs:   jobs,
+	}
+}
+
+func (s *Scheduler) Run(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	s.runCycle(ctx)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.runCycle(ctx)
+		}
+	}
+}
+
+func (s *Scheduler) runCycle(ctx context.Context) {
+	if s.agents == nil || s.jobs == nil {
+		return
+	}
+
+	cycleCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	if _, err := s.agents.MarkOffline(cycleCtx, 30*time.Second); err != nil {
+		log.Printf("scheduler: mark offline agents: %v", err)
+		return
+	}
+
+	count, err := s.jobs.RequeueStale(cycleCtx, 30*time.Second)
+	if err != nil {
+		log.Printf("scheduler: requeue stale jobs: %v", err)
+		return
+	}
+
+	if count > 0 {
+		log.Printf("scheduler: requeued %d stale jobs", count)
+	}
+}
+
+
+========== internal/agent/client.go ==========
+
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"time"
+
+	"github.com/akashverma712/faultline/internal/job"
+)
+
+type Client struct {
+	baseURL string
+	client  *http.Client
+}
+
+func NewClient(baseURL string) *Client {
+	return &Client{
+		baseURL: baseURL,
+		client: &http.Client{
+			Timeout: 10 * time.Second,
+		},
+	}
+}
+
+func (c *Client) Register() (string, error) {
+	hostname, err := os.Hostname()
+	if err != nil {
+		return "", err
+	}
+
+	reqBody := RegisterRequest{
+		Name:     hostname,
+		Hostname: hostname,
+	}
+
+	data, err := json.Marshal(reqBody)
+	if err != nil {
+		return "", err
+	}
+
+	resp, err := c.client.Post(
+		c.baseURL+"/api/v1/agents",
+		"application/json",
+		bytes.NewBuffer(data),
+	)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusCreated {
+		return "", fmt.Errorf("registration failed: %s", resp.Status)
+	}
+
+	var a Agent
+	if err := json.NewDecoder(resp.Body).Decode(&a); err != nil {
+		return "", err
+	}
+
+	return a.ID.String(), nil
+}
+
+func (c *Client) Heartbeat(id string) error {
+	return c.HeartbeatContext(context.Background(), id)
+}
+
+func (c *Client) HeartbeatContext(
+	ctx context.Context,
+	id string,
+) error {
+	req, err := http.NewRequestWithContext(
+		ctx,
+		http.MethodPost,
+		c.baseURL+"/api/v1/agents/"+id+"/heartbeat",
+		nil,
+	)
+	if err != nil {
+		return err
+	}
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("heartbeat failed: %s", resp.Status)
+	}
+
+	return nil
+}
+
+func (c *Client) ReportMetrics(
+	ctx context.Context,
+	agentID string,
+	metrics AgentMetrics,
+) error {
+	data, err := json.Marshal(metrics)
+	if err != nil {
+		return fmt.Errorf("marshal agent metrics: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(
+		ctx,
+		http.MethodPost,
+		c.baseURL+"/api/v1/agents/"+agentID+"/metrics",
+		bytes.NewBuffer(data),
+	)
+	if err != nil {
+		return fmt.Errorf("create metrics request: %w", err)
+	}
+
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("send agent metrics: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("metrics reporting failed: %s", resp.Status)
+	}
+
+	return nil
+}
+
+func (c *Client) ClaimJob(
+	ctx context.Context,
+	agentID string,
+) (*job.Job, error) {
+	req, err := http.NewRequestWithContext(
+		ctx,
+		http.MethodPost,
+		c.baseURL+"/api/v1/agents/"+agentID+"/jobs/claim",
+		nil,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNoContent {
+		return nil, nil
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("job claim failed: %s", resp.Status)
+	}
+
+	var j job.Job
+	if err := json.NewDecoder(resp.Body).Decode(&j); err != nil {
+		return nil, err
+	}
+
+	return &j, nil
+}
+
+func (c *Client) StartJob(
+	ctx context.Context,
+	jobID string,
+	agentID string,
+) error {
+	body := map[string]interface{}{
+		"agent_id": agentID,
+	}
+
+	return c.sendJobResult(
+		ctx,
+		"/api/v1/jobs/"+jobID+"/start",
+		body,
+	)
+}
+
+func (c *Client) CompleteJob(
+	ctx context.Context,
+	jobID string,
+	agentID string,
+	result json.RawMessage,
+) error {
+	body := map[string]interface{}{
+		"agent_id": agentID,
+		"result":   result,
+	}
+
+	return c.sendJobResult(
+		ctx,
+		"/api/v1/jobs/"+jobID+"/complete",
+		body,
+	)
+}
+
+func (c *Client) FailJob(
+	ctx context.Context,
+	jobID string,
+	agentID string,
+	result json.RawMessage,
+) error {
+	body := map[string]interface{}{
+		"agent_id": agentID,
+		"result":   result,
+	}
+
+	return c.sendJobResult(
+		ctx,
+		"/api/v1/jobs/"+jobID+"/fail",
+		body,
+	)
+}
+
+func (c *Client) sendJobResult(
+	ctx context.Context,
+	path string,
+	body interface{},
+) error {
+	data, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+
+	req, err := http.NewRequestWithContext(
+		ctx,
+		http.MethodPost,
+		c.baseURL+path,
+		bytes.NewBuffer(data),
+	)
+	if err != nil {
+		return err
+	}
+
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("job request failed (%s): %s", path, resp.Status)
+	}
+
+	return nil
+}
+
+
+========== internal/agent/executor.go ==========
+
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"runtime"
+	"sync"
+	"time"
+
+	"github.com/akashverma712/faultline/internal/fault"
+	"github.com/akashverma712/faultline/internal/job"
+)
+
+type ExecutionResult struct {
+	JobID        string        `json:"job_id"`
+	JobType      string        `json:"job_type"`
+	Status       string        `json:"status"`
+	Hostname     string        `json:"hostname"`
+	OS           string        `json:"os"`
+	Architecture string        `json:"architecture"`
+	CPUs         int           `json:"cpus"`
+	MemoryMB     uint64        `json:"memory_mb"`
+	Metrics      *AgentMetrics `json:"metrics,omitempty"`
+	FaultResult  *fault.Result `json:"fault_result,omitempty"`
+	DurationMS   int64         `json:"duration_ms"`
+}
+
+type FaultJobPayload struct {
+	ExperimentID string `json:"experiment_id"`
+	Name         string `json:"name"`
+	Target       string `json:"target"`
+	FaultType    string `json:"fault_type"`
+	Duration     int    `json:"duration_seconds"`
+}
+
+type Executor struct {
+	faultEngine *fault.Engine
+	cleanup     *fault.CleanupManager
+	history     *fault.History
+}
+
+func NewExecutor() *Executor {
+	engine := fault.NewEngine()
+	fault.RegisterBuiltInFaults(engine)
+
+	return NewExecutorWithFaultEngine(engine)
+}
+
+func NewExecutorWithFaultEngine(engine *fault.Engine) *Executor {
+	if engine == nil {
+		engine = fault.NewEngine()
+	}
+
+	return &Executor{
+		faultEngine: engine,
+		cleanup:     fault.NewCleanupManager(),
+		history:     fault.NewHistory(1000),
+	}
+}
+
+func (e *Executor) RegisterFault(t fault.Type, f fault.Fault) {
+	e.faultEngine.Register(t, f)
+}
+
+func (e *Executor) CleanupManager() *fault.CleanupManager {
+	return e.cleanup
+}
+
+func (e *Executor) History() *fault.History {
+	return e.history
+}
+
+func (e *Executor) Execute(
+	ctx context.Context,
+	j job.Job,
+) (json.RawMessage, error) {
+	start := time.Now()
+
+	result := ExecutionResult{
+		JobID:        j.ID.String(),
+		JobType:      j.JobType,
+		Hostname:     hostname(),
+		OS:           runtime.GOOS,
+		Architecture: runtime.GOARCH,
+		CPUs:         runtime.NumCPU(),
+	}
+
+	var err error
+
+	switch j.JobType {
+	case "health_check":
+		err = e.healthCheck(ctx, &result)
+
+	case "cpu_stress":
+		err = e.cpuStress(ctx, j.Payload)
+
+	case "memory_stress":
+		err = e.memoryStress(ctx, j.Payload, &result)
+
+	case "fault_injection":
+		err = e.executeFault(ctx, j.Payload, &result)
+
+	default:
+		err = fmt.Errorf("unsupported job type: %s", j.JobType)
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	result.Status = "completed"
+	result.DurationMS = time.Since(start).Milliseconds()
+
+	output, err := json.Marshal(result)
+	if err != nil {
+		return nil, fmt.Errorf("marshal execution result: %w", err)
+	}
+
+	return output, nil
+}
+
+func (e *Executor) executeFault(
+	ctx context.Context,
+	payload json.RawMessage,
+	result *ExecutionResult,
+) error {
+	var config FaultJobPayload
+
+	if err := json.Unmarshal(payload, &config); err != nil {
+		return fmt.Errorf("invalid fault injection payload: %w", err)
+	}
+
+	if config.ExperimentID == "" {
+		return errors.New("experiment ID is required")
+	}
+
+	if config.Target == "" {
+		return errors.New("fault target is required")
+	}
+
+	if config.FaultType == "" {
+		return errors.New("fault type is required")
+	}
+
+	if config.Duration < 1 || config.Duration > 300 {
+		return errors.New("fault duration must be between 1 and 300 seconds")
+	}
+
+	spec := fault.Spec{
+		ID:           config.ExperimentID,
+		ExperimentID: config.ExperimentID,
+		Target:       config.Target,
+		Type:         fault.Type(config.FaultType),
+		Duration:     time.Duration(config.Duration) * time.Second,
+	}
+
+	faultResult := e.faultEngine.Execute(ctx, spec)
+
+	e.history.Add(faultResult)
+
+	result.FaultResult = &faultResult
+
+	cleanupCtx, cancel := context.WithTimeout(
+		context.Background(),
+		10*time.Second,
+	)
+	defer cancel()
+
+	cleanupErr := e.cleanup.Run(cleanupCtx, config.ExperimentID)
+
+	if cleanupErr != nil {
+		return fmt.Errorf("fault cleanup failed: %w", cleanupErr)
+	}
+
+	switch faultResult.Status {
+	case "completed":
+		return nil
+
+	case "cancelled":
+		return context.Canceled
+
+	default:
+		if faultResult.Error != "" {
+			return fmt.Errorf("fault execution failed: %s", faultResult.Error)
+		}
+
+		return errors.New("fault execution failed")
+	}
+}
+
+func hostname() string {
+	name, err := os.Hostname()
+	if err != nil {
+		return "unknown"
+	}
+
+	return name
+}
+
+func (e *Executor) healthCheck(
+	ctx context.Context,
+	result *ExecutionResult,
+) error {
+	metrics, err := CollectMetrics(ctx)
+	if err != nil {
+		return fmt.Errorf("health check failed: %w", err)
+	}
+
+	result.Metrics = metrics
+
+	return nil
+}
+
+func (e *Executor) cpuStress(
+	ctx context.Context,
+	payload json.RawMessage,
+) error {
+	var config struct {
+		DurationSeconds int `json:"duration_seconds"`
+	}
+
+	if err := json.Unmarshal(payload, &config); err != nil {
+		return fmt.Errorf("invalid CPU stress payload: %w", err)
+	}
+
+	if config.DurationSeconds < 1 || config.DurationSeconds > 10 {
+		return errors.New("duration must be between 1 and 10 seconds")
+	}
+
+	workerCtx, cancel := context.WithCancel(ctx)
+
+	var wg sync.WaitGroup
+
+	workers := runtime.NumCPU()
+	if workers > 4 {
+		workers = 4
+	}
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			var value uint64
+
+			for {
+				select {
+				case <-workerCtx.Done():
+					return
+
+				default:
+					value++
+					value *= 3
+					value ^= 17
+				}
+			}
+		}()
+	}
+
+	timer := time.NewTimer(
+		time.Duration(config.DurationSeconds) * time.Second,
+	)
+
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+
+	cancel()
+	wg.Wait()
+
+	return ctx.Err()
+}
+
+func (e *Executor) memoryStress(
+	ctx context.Context,
+	payload json.RawMessage,
+	result *ExecutionResult,
+) error {
+	var config struct {
+		MemoryMB int `json:"memory_mb"`
+	}
+
+	if err := json.Unmarshal(payload, &config); err != nil {
+		return fmt.Errorf("invalid memory stress payload: %w", err)
+	}
+
+	if config.MemoryMB < 1 || config.MemoryMB > 64 {
+		return errors.New("memory must be between 1 and 64 MB")
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	memory := make([]byte, config.MemoryMB*1024*1024)
+
+	for i := 0; i < len(memory); i += 4096 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+
+		default:
+			memory[i] = 1
+		}
+	}
+
+	result.MemoryMB = uint64(config.MemoryMB)
+
+	runtime.KeepAlive(memory)
+
+	return nil
+}
+
+
+========== internal/agent/handler.go ==========
+
+package agent
+
+import (
+	"encoding/json"
+	"net"
+	"net/http"
+	"strings"
+
+	"github.com/google/uuid"
+)
+
+type Handler struct {
+	store *Store
+}
+
+func NewHandler(store *Store) *Handler {
+	return &Handler{store: store}
+}
+
+func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
+	var req RegisterRequest
+
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Invalid request", http.StatusBadRequest)
+		return
+	}
+
+	req.Name = strings.TrimSpace(req.Name)
+	req.Hostname = strings.TrimSpace(req.Hostname)
+
+	if req.Name == "" || req.Hostname == "" {
+		http.Error(w, "Name and hostname required", http.StatusBadRequest)
+		return
+	}
+
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		ip = r.RemoteAddr
+	}
+
+	a, err := h.store.Register(r.Context(), req, ip)
+	if err != nil {
+		http.Error(w, "Registration failed", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+
+	json.NewEncoder(w).Encode(a)
+}
+
+func (h *Handler) Heartbeat(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		http.Error(w, "Invalid agent ID", http.StatusBadRequest)
+		return
+	}
+
+	err = h.store.Heartbeat(r.Context(), id)
+	if err != nil {
+		http.Error(w, "Agent not found or update failed", http.StatusNotFound)
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) List(w http.ResponseWriter, r *http.Request) {
+	agents, err := h.store.List(r.Context())
+	if err != nil {
+		http.Error(w, "Failed to fetch agents", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(agents)
+}
+
+// Metrics receives and persists an agent's system metrics.
+func (h *Handler) Metrics(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		http.Error(w, "Invalid agent ID", http.StatusBadRequest)
+		return
+	}
+
+	var metrics AgentMetrics
+
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+
+	if err := decoder.Decode(&metrics); err != nil {
+		http.Error(w, "Invalid metrics payload", http.StatusBadRequest)
+		return
+	}
+
+	if err := h.store.SaveMetrics(r.Context(), id, metrics); err != nil {
+		http.Error(w, "Failed to save metrics", http.StatusInternalServerError)
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("POST /api/v1/agents", h.Register)
+
+	mux.HandleFunc(
+		"POST /api/v1/agents/{id}/heartbeat",
+		h.Heartbeat,
+	)
+
+	mux.HandleFunc(
+		"GET /api/v1/agents",
+		h.List,
+	)
+
+	mux.HandleFunc(
+		"POST /api/v1/agents/{id}/metrics",
+		h.Metrics,
+	)
+}
+
+
+========== internal/agent/model.go ==========
+
+package agent
+
+import (
+	"time"
+
+	"github.com/google/uuid"
+)
+
+type AgentStatus string
+
+const (
+	StatusOnline  AgentStatus = "online"
+	StatusOffline AgentStatus = "offline"
+)
+
+type Agent struct {
+	ID            uuid.UUID   `json:"id"`
+	Name          string      `json:"name"`
+	Hostname      string      `json:"hostname"`
+	IPAddress     string      `json:"ip_address"`
+	Status        AgentStatus `json:"status"`
+	LastHeartbeat time.Time   `json:"last_heartbeat"`
+	CreatedAt     time.Time   `json:"created_at"`
+}
+
+type RegisterRequest struct {
+	Name     string `json:"name"`
+	Hostname string `json:"hostname"`
+}
+
+
+========== internal/agent/store.go ==========
+
+package agent
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"math"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+type Store struct {
+	db *sql.DB
+}
+
+func NewStore(db *sql.DB) *Store {
+	return &Store{db: db}
+}
+
+func (s *Store) Register(
+	ctx context.Context,
+	req RegisterRequest,
+	ip string,
+) (*Agent, error) {
+	a := &Agent{}
+
+	err := s.db.QueryRowContext(ctx, `
+		INSERT INTO agents (
+			name, hostname, ip_address, status, last_heartbeat
+		)
+		VALUES ($1, $2, $3, 'online', NOW())
+		RETURNING id, name, hostname, ip_address, status,
+		          last_heartbeat, created_at
+	`,
+		req.Name,
+		req.Hostname,
+		ip,
+	).Scan(
+		&a.ID,
+		&a.Name,
+		&a.Hostname,
+		&a.IPAddress,
+		&a.Status,
+		&a.LastHeartbeat,
+		&a.CreatedAt,
+	)
+
+	if err != nil {
+		return nil, err
+	}
+
+	return a, nil
+}
+
+func (s *Store) Heartbeat(
+	ctx context.Context,
+	id uuid.UUID,
+) error {
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE agents
+		SET status = 'online',
+		    last_heartbeat = NOW()
+		WHERE id = $1
+	`, id)
+
+	if err != nil {
+		return err
+	}
+
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+
+	if rows == 0 {
+		return sql.ErrNoRows
+	}
+
+	return nil
+}
+
+func (s *Store) List(ctx context.Context) ([]Agent, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, name, hostname, ip_address,
+		       status, last_heartbeat, created_at
+		FROM agents
+		ORDER BY created_at DESC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var agents []Agent
+
+	for rows.Next() {
+		var a Agent
+
+		if err := rows.Scan(
+			&a.ID,
+			&a.Name,
+			&a.Hostname,
+			&a.IPAddress,
+			&a.Status,
+			&a.LastHeartbeat,
+			&a.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+
+		agents = append(agents, a)
+	}
+
+	return agents, rows.Err()
+}
+
+func (s *Store) MarkOffline(
+	ctx context.Context,
+	timeout time.Duration,
+) (int64, error) {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE agents
+		SET status = 'offline'
+		WHERE status = 'online'
+		  AND last_heartbeat < NOW() - ($1 * INTERVAL '1 second')
+	`, timeout.Seconds())
+
+	if err != nil {
+		return 0, err
+	}
+
+	return result.RowsAffected()
+}
+
+// SaveMetrics persists an agent's system metrics.
+func (s *Store) SaveMetrics(
+	ctx context.Context,
+	agentID uuid.UUID,
+	metrics AgentMetrics,
+) error {
+
+	if agentID == uuid.Nil {
+		return fmt.Errorf("invalid agent ID")
+	}
+
+	if math.IsNaN(metrics.CPUUsagePercent) ||
+		math.IsInf(metrics.CPUUsagePercent, 0) ||
+		metrics.CPUUsagePercent < 0 ||
+		metrics.CPUUsagePercent > 100 {
+		return fmt.Errorf("invalid CPU usage percentage")
+	}
+
+	if math.IsNaN(metrics.MemoryPercent) ||
+		math.IsInf(metrics.MemoryPercent, 0) ||
+		metrics.MemoryPercent < 0 ||
+		metrics.MemoryPercent > 100 {
+		return fmt.Errorf("invalid memory percentage")
+	}
+
+	if metrics.MemoryUsedKB > metrics.MemoryTotalKB {
+		return fmt.Errorf("memory used cannot exceed total memory")
+	}
+
+	if metrics.MemoryTotalKB > math.MaxInt64 ||
+		metrics.MemoryUsedKB > math.MaxInt64 {
+		return fmt.Errorf("memory metrics exceed PostgreSQL BIGINT range")
+	}
+
+	if metrics.ProcessCount < 0 {
+		return fmt.Errorf("invalid process count")
+	}
+
+	collectedAt := metrics.CollectedAt
+	if collectedAt.IsZero() {
+		collectedAt = time.Now().UTC()
+	}
+
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO agent_metrics (
+			agent_id,
+			cpu_usage_percent,
+			memory_total_kb,
+			memory_used_kb,
+			memory_percent,
+			process_count,
+			collected_at
+		)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+	`,
+		agentID,
+		metrics.CPUUsagePercent,
+		int64(metrics.MemoryTotalKB),
+		int64(metrics.MemoryUsedKB),
+		metrics.MemoryPercent,
+		metrics.ProcessCount,
+		collectedAt,
+	)
+
+	if err != nil {
+		return fmt.Errorf("save agent metrics: %w", err)
+	}
+
+	return nil
+}
+
+
+========== internal/agent/worker.go ==========
+
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"log"
+	"sync"
+	"time"
+)
+
+type Worker struct {
+	client   *Client
+	executor *Executor
+	agentID  string
+	interval time.Duration
+}
+
+func NewWorker(
+	client *Client,
+	executor *Executor,
+	agentID string,
+) *Worker {
+	return &Worker{
+		client:   client,
+		executor: executor,
+		agentID:  agentID,
+		interval: 3 * time.Second,
+	}
+}
+
+func (w *Worker) Run(ctx context.Context) {
+	log.Println("FAULTLINE WORKER STARTED")
+
+	var wg sync.WaitGroup
+
+	wg.Add(1)
+
+	go func() {
+		defer wg.Done()
+		w.reportMetrics(ctx)
+	}()
+
+	ticker := time.NewTicker(w.interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			log.Println("Worker shutting down")
+			wg.Wait()
+			log.Println("All worker routines stopped")
+			return
+
+		case <-ticker.C:
+			w.processNextJob(ctx)
+		}
+	}
+}
+
+func (w *Worker) reportMetrics(ctx context.Context) {
+	log.Println("Agent metrics reporting started")
+
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			log.Println("Metrics reporting stopped")
+			return
+
+		case <-ticker.C:
+
+			metrics, err := CollectMetrics(ctx)
+			if err != nil {
+				if ctx.Err() == nil {
+					log.Println("Metrics collection failed:", err)
+				}
+				continue
+			}
+
+			if metrics == nil {
+				log.Println("Metrics collection returned nil")
+				continue
+			}
+
+			if err := w.client.ReportMetrics(
+				ctx,
+				w.agentID,
+				*metrics,
+			); err != nil {
+				if ctx.Err() == nil {
+					log.Println("Metrics reporting failed:", err)
+				}
+				continue
+			}
+
+			log.Println("Agent metrics reported successfully")
+		}
+	}
+}
+
+func (w *Worker) processNextJob(ctx context.Context) {
+	j, err := w.client.ClaimJob(ctx, w.agentID)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Println("Job polling failed:", err)
+		}
+		return
+	}
+
+	if j == nil {
+		return
+	}
+
+	jobID := j.ID.String()
+
+	log.Printf(
+		"Job received: %s | Type: %s",
+		jobID,
+		j.JobType,
+	)
+
+	if err := w.client.StartJob(
+		ctx,
+		jobID,
+		w.agentID,
+	); err != nil {
+		log.Println("Failed to start job:", err)
+		return
+	}
+
+	log.Printf("Job started: %s", jobID)
+
+	result, err := w.executor.Execute(ctx, *j)
+
+	if err != nil {
+		log.Println("Job execution failed:", err)
+
+		failureResult, marshalErr := json.Marshal(
+			map[string]string{
+				"error": err.Error(),
+			},
+		)
+
+		if marshalErr != nil {
+			log.Println("Failed to encode failure result:", marshalErr)
+			return
+		}
+
+		if reportErr := w.client.FailJob(
+			ctx,
+			jobID,
+			w.agentID,
+			failureResult,
+		); reportErr != nil {
+			log.Println("Failed to report job failure:", reportErr)
+		}
+
+		return
+	}
+
+	if err := w.client.CompleteJob(
+		ctx,
+		jobID,
+		w.agentID,
+		result,
+	); err != nil {
+		log.Println("Failed to report job completion:", err)
+		return
+	}
+
+	log.Printf("Job completed successfully: %s", jobID)
+}
+
+
+========== internal/fault/engine.go ==========
+
+package fault
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+)
+
+type Engine struct {
+	mu     sync.RWMutex
+	faults map[Type]Fault
+}
+
+func NewEngine() *Engine {
+	return &Engine{
+		faults: make(map[Type]Fault),
+	}
+}
+
+func (e *Engine) Register(t Type, f Fault) {
+	if f == nil || t == "" {
+		return
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	e.faults[t] = f
+}
+
+func (e *Engine) Execute(ctx context.Context, spec Spec) Result {
+	start := time.Now().UTC()
+
+	result := Result{
+		ID:        spec.ID,
+		Target:    spec.Target,
+		Type:      spec.Type,
+		Status:    "running",
+		StartedAt: start,
+	}
+
+	finish := func(status, message string) Result {
+		result.Status = status
+		result.Error = message
+		result.EndedAt = time.Now().UTC()
+		result.Duration = result.EndedAt.Sub(start)
+		return result
+	}
+
+	if ctx == nil {
+		return finish("failed", "execution context is required")
+	}
+
+	if err := ctx.Err(); err != nil {
+		return finish("cancelled", err.Error())
+	}
+
+	if spec.ID == "" {
+		return finish("failed", "fault ID is required")
+	}
+
+	if spec.Target == "" {
+		return finish("failed", "fault target is required")
+	}
+
+	if spec.Type == "" {
+		return finish("failed", "fault type is required")
+	}
+
+	if spec.Duration <= 0 || spec.Duration > 5*time.Minute {
+		return finish("failed", "fault duration must be between 1ns and 5 minutes")
+	}
+
+	e.mu.RLock()
+	f, exists := e.faults[spec.Type]
+	e.mu.RUnlock()
+
+	if !exists {
+		return finish(
+			"failed",
+			fmt.Sprintf("unsupported fault type: %s", spec.Type),
+		)
+	}
+
+	faultCtx, cancel := context.WithTimeout(ctx, spec.Duration)
+	defer cancel()
+
+	err := f.Execute(faultCtx, spec)
+
+	if ctx.Err() != nil {
+		return finish("cancelled", ctx.Err().Error())
+	}
+
+	if errors.Is(err, context.DeadlineExceeded) {
+		return finish("completed", "")
+	}
+
+	if errors.Is(err, context.Canceled) {
+		return finish("cancelled", err.Error())
+	}
+
+	if err != nil {
+		return finish("failed", err.Error())
+	}
+
+	return finish("completed", "")
+}
+
+
+========== internal/fault/cleanup.go ==========
+
+package fault
+
+import (
+	"context"
+	"errors"
+	"sort"
+	"sync"
+)
+
+type CleanupFunc func(context.Context) error
+
+type CleanupManager struct {
+	mu       sync.Mutex
+	cleanups map[string][]CleanupFunc
+}
+
+func NewCleanupManager() *CleanupManager {
+	return &CleanupManager{
+		cleanups: make(map[string][]CleanupFunc),
+	}
+}
+
+func (m *CleanupManager) Add(id string, fn CleanupFunc) error {
+	if id == "" {
+		return errors.New("cleanup id is required")
+	}
+	if fn == nil {
+		return errors.New("cleanup function is required")
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.cleanups[id] = append(m.cleanups[id], fn)
+	return nil
+}
+
+func (m *CleanupManager) Run(ctx context.Context, id string) error {
+	m.mu.Lock()
+	functions := m.cleanups[id]
+	delete(m.cleanups, id)
+	m.mu.Unlock()
+
+	var result error
+
+	for i := len(functions) - 1; i >= 0; i-- {
+		result = errors.Join(result, functions[i](ctx))
+	}
+
+	return result
+}
+
+func (m *CleanupManager) RunAll(ctx context.Context) error {
+	m.mu.Lock()
+
+	ids := make([]string, 0, len(m.cleanups))
+	for id := range m.cleanups {
+		ids = append(ids, id)
+	}
+
+	m.mu.Unlock()
+
+	sort.Strings(ids)
+
+	var result error
+	for _, id := range ids {
+		result = errors.Join(result, m.Run(ctx, id))
+	}
+
+	return result
+}
+
+func (m *CleanupManager) Pending() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return len(m.cleanups)
+}
+
+
+========== internal/fault/history.go ==========
+
+package fault
+
+import (
+	"errors"
+	"sync"
+)
+
+type History struct {
+	mu         sync.RWMutex
+	results    []Result
+	maxEntries int
+}
+
+func NewHistory(maxEntries int) *History {
+	if maxEntries <= 0 {
+		maxEntries = 1000
+	}
+
+	return &History{
+		results:    make([]Result, 0),
+		maxEntries: maxEntries,
+	}
+}
+
+func (h *History) Add(result Result) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.results = append(h.results, result)
+
+	if len(h.results) > h.maxEntries {
+		h.results = append([]Result(nil), h.results[len(h.results)-h.maxEntries:]...)
+	}
+}
+
+func (h *History) Get(id string) (Result, error) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	for i := len(h.results) - 1; i >= 0; i-- {
+		if h.results[i].ID == id {
+			return h.results[i], nil
+		}
+	}
+
+	return Result{}, errors.New("execution history entry not found")
+}
+
+func (h *History) List(limit int) []Result {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	if limit <= 0 || limit > len(h.results) {
+		limit = len(h.results)
+	}
+
+	results := make([]Result, 0, limit)
+
+	for i := len(h.results) - 1; i >= len(h.results)-limit; i-- {
+		results = append(results, h.results[i])
+	}
+
+	return results
+}
+
+func (h *History) Count() int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	return len(h.results)
+}
+
+func (h *History) Clear() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.results = nil
+}
+
+
+========== internal/database/postgres.go ==========
+
+package database
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"embed"
+	"fmt"
+	"log"
+	"sort"
+	"strings"
+	"time"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+)
+
+var migrationFiles embed.FS
+
+const (
+	maxOpenConnections = 25
+	maxIdleConnections = 10
+
+	migrationLockID int64 = 72819342
+)
+
+func Connect(
+	ctx context.Context,
+	databaseURL string,
+) (*sql.DB, error) {
+	if databaseURL == "" {
+		return nil, fmt.Errorf("database URL is required")
+	}
+
+	db, err := sql.Open("pgx", databaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("open database: %w", err)
+	}
+
+	db.SetMaxOpenConns(maxOpenConnections)
+	db.SetMaxIdleConns(maxIdleConnections)
+	db.SetConnMaxLifetime(30 * time.Minute)
+	db.SetConnMaxIdleTime(5 * time.Minute)
+
+	pingCtx, cancel := context.WithTimeout(
+		ctx,
+		5*time.Second,
+	)
+	defer cancel()
+
+	if err := db.PingContext(pingCtx); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("connect to postgres: %w", err)
+	}
+
+	return db, nil
+}
+
+func RunMigrations(
+	ctx context.Context,
+	db *sql.DB,
+) error {
+	if db == nil {
+		return fmt.Errorf("database connection is required")
+	}
+
+	if ctx == nil {
+		return fmt.Errorf("migration context is required")
+	}
+
+	migrations, err := migrationFiles.ReadDir("migrations")
+	if err != nil {
+		return fmt.Errorf(
+			"read migrations directory: %w",
+			err,
+		)
+	}
+
+	var files []string
+
+	for _, migration := range migrations {
+		if migration.IsDir() ||
+			!strings.HasSuffix(migration.Name(), ".sql") {
+			continue
+		}
+
+		files = append(files, migration.Name())
+	}
+
+	sort.Strings(files)
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf(
+			"acquire migration connection: %w",
+			err,
+		)
+	}
+	defer conn.Close()
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf(
+			"begin migration transaction: %w",
+			err,
+		)
+	}
+	defer tx.Rollback()
+
+	_, err = tx.ExecContext(
+		ctx,
+		`SELECT pg_advisory_xact_lock($1)`,
+		migrationLockID,
+	)
+	if err != nil {
+		return fmt.Errorf(
+			"acquire migration lock: %w",
+			err,
+		)
+	}
+
+	_, err = tx.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			id BIGSERIAL PRIMARY KEY,
+			name VARCHAR(255) NOT NULL UNIQUE,
+			checksum VARCHAR(64) NOT NULL,
+			applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)
+	`)
+	if err != nil {
+		return fmt.Errorf(
+			"create migration tracking table: %w",
+			err,
+		)
+	}
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT name, checksum
+		FROM schema_migrations
+	`)
+	if err != nil {
+		return fmt.Errorf(
+			"read migration history: %w",
+			err,
+		)
+	}
+
+	applied := make(map[string]string)
+
+	for rows.Next() {
+		var name string
+		var checksum string
+
+		if err := rows.Scan(&name, &checksum); err != nil {
+			rows.Close()
+			return fmt.Errorf(
+				"scan migration history: %w",
+				err,
+			)
+		}
+
+		applied[name] = checksum
+	}
+
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf(
+			"iterate migration history: %w",
+			err,
+		)
+	}
+
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf(
+			"close migration history rows: %w",
+			err,
+		)
+	}
+
+	appliedCount := 0
+
+	for _, name := range files {
+		path := "migrations/" + name
+
+		content, err := migrationFiles.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf(
+				"read migration %s: %w",
+				name,
+				err,
+			)
+		}
+
+		checksum := fmt.Sprintf(
+			"%x",
+			sha256.Sum256(content),
+		)
+
+		if existingChecksum, exists := applied[name]; exists {
+			if existingChecksum != checksum {
+				return fmt.Errorf(
+					"migration checksum mismatch: %s; "+
+						"applied migrations must not be modified",
+					name,
+				)
+			}
+
+			continue
+		}
+
+		if strings.TrimSpace(string(content)) == "" {
+			return fmt.Errorf(
+				"migration %s is empty",
+				name,
+			)
+		}
+
+		log.Printf("Applying migration: %s", name)
+
+		if _, err := tx.ExecContext(
+			ctx,
+			string(content),
+		); err != nil {
+			return fmt.Errorf(
+				"execute migration %s: %w",
+				name,
+				err,
+			)
+		}
+
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO schema_migrations (
+				name,
+				checksum
+			)
+			VALUES ($1, $2)
+		`, name, checksum)
+
+		if err != nil {
+			return fmt.Errorf(
+				"record migration %s: %w",
+				name,
+				err,
+			)
+		}
+
+		appliedCount++
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf(
+			"commit migrations: %w",
+			err,
+		)
+	}
+
+	log.Printf(
+		"Database migrations completed. Applied: %d, Total: %d",
+		appliedCount,
+		len(files),
+	)
+
+	return nil
+}
+
+
+========== docker-compose.yml ==========
+
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: faultline-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: faultline
+      POSTGRES_PASSWORD: faultline_dev
+      POSTGRES_DB: faultline
+    ports:
+      - "5432:5432"
+    volumes:
+      - faultline_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U faultline -d faultline"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  faultline_postgres_data:
+
+
+========== go.mod ==========
+
+module github.com/akashverma712/faultline
+
+go 1.27.2
+
+require (
+	github.com/google/uuid v1.6.0
+	github.com/jackc/pgx/v5 v5.14.0
+	github.com/shirou/gopsutil/v4 v4.26.11
+)
+
+require (
+	github.com/ebitengine/purego v0.11.3 // indirect
+	github.com/go-ole/go-ole v1.2.6 // indirect
+	github.com/jackc/pgpassfile v1.0.0 // indirect
+	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
+	github.com/jackc/puddle/v2 v2.2.4 // indirect
+	github.com/lufia/plan9stats v0.0.0-20211012122336-39d0f177ccd0 // indirect
+	github.com/power-devops/perfstat v0.0.0-20260916203055-22a1a467d9f0 // indirect
+	github.com/tklauser/go-sysconf v0.4.0 // indirect
+	github.com/tklauser/numcpus v0.12.0 // indirect
+	github.com/yusufpapurcu/wmi v1.2.4 // indirect
+	golang.org/x/sync v0.22.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/text v0.41.0 // indirect
+)

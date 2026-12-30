@@ -25,7 +25,7 @@ type FaultJobPayload struct {
 	Name         string `json:"name"`
 	Target       string `json:"target"`
 	FaultType    string `json:"fault_type"`
-	Duration     int    `json:"duration"`
+	Duration     int    `json:"duration_seconds"`
 }
 
 func NewJobDispatcher(store JobCreator) *JobDispatcher {
