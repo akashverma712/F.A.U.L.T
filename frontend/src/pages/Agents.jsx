@@ -1,0 +1,17 @@
+import { useState } from 'react'
+import { RadioTower, RefreshCw, Server, Cpu, MemoryStick, Copy, MoreHorizontal } from 'lucide-react'
+import SectionHeader from '../components/SectionHeader.jsx'
+import StatusBadge from '../components/StatusBadge.jsx'
+import { agents as seedAgents } from '../data/mockData.js'
+
+export default function Agents() {
+  const [items, setItems] = useState(seedAgents)
+  const [copied, setCopied] = useState(false)
+  const copy = async () => { await navigator.clipboard?.writeText('faultline-agent register --endpoint http://localhost:8080'); setCopied(true); setTimeout(()=>setCopied(false),1500) }
+  return <div>
+    <SectionHeader eyebrow="Infrastructure inventory" title="Agents" description="Monitor the agents connected to your control plane." action={<button className="btn-secondary" onClick={()=>setItems([...seedAgents])}><RefreshCw size={14}/> Refresh</button>}/>
+    <div className="mb-5 grid gap-3 sm:grid-cols-3"><div className="panel p-4"><p className="eyebrow">Total agents</p><p className="mt-2 text-2xl font-extrabold">{items.length.toString().padStart(2,'0')}</p></div><div className="panel p-4"><p className="eyebrow">Healthy</p><p className="mt-2 text-2xl font-extrabold text-emerald-300">{items.filter(x=>x.status==='Healthy').length.toString().padStart(2,'0')}</p></div><div className="panel p-4"><p className="eyebrow">Needs attention</p><p className="mt-2 text-2xl font-extrabold text-amber-300">{items.filter(x=>x.status!=='Healthy').length.toString().padStart(2,'0')}</p></div></div>
+    <div className="mb-5 flex flex-col justify-between gap-3 rounded-xl border border-cyan-300/20 bg-cyan-300/5 p-4 sm:flex-row sm:items-center"><div><p className="text-sm font-extrabold text-slate-100">Connect a new agent</p><p className="mt-1 text-xs text-slate-400">Run the registration command on the machine you want to monitor.</p></div><button onClick={copy} className="btn-secondary shrink-0"><Copy size={14}/>{copied?'Copied':'Copy command'}</button></div>
+    <div className="grid gap-4 lg:grid-cols-2">{items.map(a=><div key={a.id} className="panel p-5"><div className="flex items-start justify-between"><div className="flex items-center gap-3"><div className="grid h-10 w-10 place-items-center rounded-xl border border-line bg-[#0b1017] text-cyan-300"><Server size={18}/></div><div><h3 className="text-sm font-extrabold">{a.name}</h3><p className="mono mt-1 text-[10px] text-slate-500">{a.id} · {a.host}</p></div></div><StatusBadge status={a.status}/></div><div className="mt-5 grid grid-cols-2 gap-3"><div className="rounded-lg bg-[#0b1017] p-3"><div className="flex items-center gap-2 text-[10px] text-slate-500"><Cpu size={13}/> CPU usage</div><p className="mt-2 text-lg font-extrabold">{a.cpu}%</p><div className="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-800"><div className={`h-full rounded-full ${a.cpu>80?'bg-amber-400':'bg-cyan-300'}`} style={{width:`${a.cpu}%`}}/></div></div><div className="rounded-lg bg-[#0b1017] p-3"><div className="flex items-center gap-2 text-[10px] text-slate-500"><MemoryStick size={13}/> Memory usage</div><p className="mt-2 text-lg font-extrabold">{a.memory}%</p><div className="mt-2 h-1.5 overflow-hidden rounded-full bg-slate-800"><div className="h-full rounded-full bg-violet-300" style={{width:`${a.memory}%`}}/></div></div></div><div className="mt-4 flex flex-wrap justify-between gap-2 border-t border-line pt-4 text-[10px] text-slate-500"><span>{a.os} · {a.version}</span><span>Last seen {a.lastSeen}</span></div></div>)}</div>
+  </div>
+}

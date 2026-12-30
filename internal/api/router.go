@@ -48,7 +48,6 @@ func NewRouter(
 		}
 
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
 
 		if err := json.NewEncoder(w).Encode(metrics); err != nil {
 			return
@@ -61,5 +60,5 @@ func NewRouter(
 		_, _ = w.Write([]byte(`{"status":"healthy","service":"faultline"}`))
 	})
 
-	return middleware.Logger(mux)
+	return middleware.CORS(middleware.Logger(mux))
 }
